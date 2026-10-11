@@ -4,14 +4,15 @@ use crate::config::Config;
 use crate::downloader::TileKey;
 use crate::geo::MapState;
 use crate::persist::MapPersist;
-use gtk::gdk::Texture;
+use crate::texture_cache::TextureCache;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 /// Soft cap on decoded tiles kept in memory; the disk cache is the real store.
-const TEXTURE_CAP: usize = 2048;
+const TEXTURE_CAP: usize = 1024;
 
 pub type SharedState = Rc<RefCell<AppState>>;
 
@@ -22,7 +23,7 @@ pub struct AppState {
     pub map: MapState,
     pub active_provider: usize,
     /// Decoded tiles, uploaded once as GPU textures, ready to paint.
-    pub textures: HashMap<TileKey, Texture>,
+    pub textures: TextureCache,
     /// Tiles currently requested from the downloader (avoids duplicate fetches).
     pub inflight: HashSet<TileKey>,
     /// Last known pointer position over the map (for cursor-anchored zoom).
@@ -31,6 +32,8 @@ pub struct AppState {
     pub drag_start_center: (f64, f64),
     /// Geographic point of the most recent right-click.
     pub last_click_lonlat: (f64, f64),
+    /// Time of the most recent user interaction (drag/pan/zoom/keyboard/click).
+    pub last_activity: Instant,
 }
 
 impl AppState {
@@ -47,11 +50,12 @@ impl AppState {
             config_path,
             map,
             active_provider,
-            textures: HashMap::new(),
+            textures: TextureCache::new(TEXTURE_CAP),
             inflight: HashSet::new(),
             last_pointer: (0.0, 0.0),
             drag_start_center: (0.0, 0.0),
             last_click_lonlat: (0.0, 0.0),
+            last_activity: Instant::now(),
         }))
     }
 
@@ -89,12 +93,8 @@ impl AppState {
             .unwrap_or(19)
     }
 
-    /// Insert a decoded tile, discarding the whole in-memory set if it grows
-    /// past the soft cap (tiles reload quickly from disk).
-    pub fn insert_texture(&mut self, key: TileKey, texture: Texture) {
-        if self.textures.len() >= TEXTURE_CAP {
-            self.textures.clear();
-        }
-        self.textures.insert(key, texture);
+    /// Record user interaction (drag, pan, zoom, keyboard, click) to track idle time.
+    pub fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
     }
 }

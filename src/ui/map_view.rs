@@ -69,7 +69,7 @@ fn append_tile(
         return;
     }
 
-    if let Some(texture) = st.textures.get(&key).cloned() {
+    if let Some(texture) = st.textures.get(&key) {
         let bounds = graphene::Rect::new(dst_x as f32, dst_y as f32, TILE_SIZE as f32, TILE_SIZE as f32);
         snapshot.append_scaled_texture(&texture, filter, &bounds);
         return;
@@ -117,7 +117,7 @@ fn append_hidpi_composite(
     for (i, (ox, oy)) in offsets.iter().enumerate() {
         let ckey = TileKey { provider, tile: TileId::new(cz, cx0 + ox, cy0 + oy) };
         match st.textures.get(&ckey) {
-            Some(texture) => children[i] = Some(texture.clone()),
+            Some(texture) => children[i] = Some(texture),
             None => {
                 all_present = false;
                 if st.inflight.insert(ckey) {
@@ -161,7 +161,7 @@ fn append_hidpi_composite(
 /// ancestor tile (up to 4 zoom levels up). Returns `false` if none is cached.
 fn append_ancestor_fallback(
     snapshot: &gtk::Snapshot,
-    st: &crate::app_state::AppState,
+    st: &mut crate::app_state::AppState,
     key: TileKey,
     dst_x: f64,
     dst_y: f64,
@@ -193,7 +193,7 @@ fn append_ancestor_fallback(
             snapshot.translate(&graphene::Point::new(dst_x as f32, dst_y as f32));
             snapshot.scale(scale as f32, scale as f32);
             let bounds = graphene::Rect::new(-sub_x as f32, -sub_y as f32, TILE_SIZE as f32, TILE_SIZE as f32);
-            snapshot.append_scaled_texture(texture, filter, &bounds);
+            snapshot.append_scaled_texture(&texture, filter, &bounds);
             snapshot.restore();
             snapshot.pop();
             return true;
@@ -377,6 +377,7 @@ pub fn build(
         let state_begin = state.clone();
         drag.connect_drag_begin(move |_, _x, _y| {
             let mut st = state_begin.borrow_mut();
+            st.note_activity();
             st.drag_start_center = st.map.center_world();
         });
         let state_update = state.clone();
@@ -384,6 +385,7 @@ pub fn build(
         drag.connect_drag_update(move |_, offset_x, offset_y| {
             let Some(area) = area_weak.upgrade() else { return };
             let mut st = state_update.borrow_mut();
+            st.note_activity();
             let (sx, sy) = st.drag_start_center;
             st.map.set_center_world(sx - offset_x, sy - offset_y);
             drop(st);
@@ -397,7 +399,9 @@ pub fn build(
         let motion = gtk::EventControllerMotion::new();
         let state = state.clone();
         motion.connect_motion(move |_, x, y| {
-            state.borrow_mut().last_pointer = (x, y);
+            let mut st = state.borrow_mut();
+            st.last_pointer = (x, y);
+            st.note_activity();
         });
         area.add_controller(motion);
     }
@@ -418,6 +422,7 @@ pub fn build(
                 return gtk::glib::Propagation::Proceed;
             };
             let mut st = state.borrow_mut();
+            st.note_activity();
             let sens = st.config.general.scroll_sensitivity.clamp(0.05, 10.0);
             let (w, h) = (area.width() as f64, area.height() as f64);
             let (px, py) = st.last_pointer;
@@ -459,6 +464,7 @@ pub fn build(
         gzoom.connect_scale_changed(move |_, scale| {
             let Some(area) = area_weak.upgrade() else { return };
             let mut st = state_scale.borrow_mut();
+            st.note_activity();
             if !st.config.general.pinch_zoom_enabled {
                 return;
             }

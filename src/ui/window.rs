@@ -16,6 +16,10 @@ use std::rc::Rc;
 
 /// Pixels moved per keyboard/button pan step.
 const PAN_STEP: f64 = 120.0;
+/// Seconds of inactivity before idle tile eviction kicks in.
+const IDLE_THRESHOLD_SECS: u64 = 30;
+/// Target cache size when idle eviction runs (tiles are thinned to this count).
+const IDLE_TARGET_TILES: usize = 128;
 
 pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downloader>) {
     install_css();
@@ -62,6 +66,7 @@ pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downl
     install_context_menu(&state, &area);
     install_keyboard(&window, &state, &area, &downloader);
     install_state_persistence(&window, &state);
+    install_idle_eviction(&state);
     pump_results(state, area, downloader, queue_label);
 
     window.present();
@@ -90,6 +95,19 @@ fn install_state_persistence(window: &gtk::ApplicationWindow, state: &SharedStat
             glib::ControlFlow::Continue
         });
     }
+}
+
+/// Periodically evict least-recently-used tiles when the app has been idle.
+fn install_idle_eviction(state: &SharedState) {
+    let state = state.clone();
+    glib::timeout_add_seconds_local(10, move || {
+        let mut st = state.borrow_mut();
+        let idle_duration = st.last_activity.elapsed();
+        if idle_duration.as_secs() >= IDLE_THRESHOLD_SECS && st.textures.len() > IDLE_TARGET_TILES {
+            st.textures.evict_down_to(IDLE_TARGET_TILES);
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 /// Install the application-wide CSS used by the floating HUD widgets.
@@ -291,6 +309,7 @@ fn install_context_menu(state: &SharedState, area: &MapArea) {
         let Some(area) = area_weak.upgrade() else { return };
         {
             let mut st = state.borrow_mut();
+            st.note_activity();
             let (w, h) = (area.width() as f64, area.height() as f64);
             st.last_click_lonlat = st.map.screen_to_lonlat(x, y, w, h);
         }
@@ -314,6 +333,7 @@ fn install_keyboard(
     let window_for_closure = window.clone();
     keys.connect_key_pressed(move |_, keyval, _code, _mods| {
         let window = &window_for_closure;
+        state.borrow_mut().note_activity();
         match keyval {
             Key::Up => pan(&state, &area, 0.0, -PAN_STEP),
             Key::Down => pan(&state, &area, 0.0, PAN_STEP),
@@ -445,7 +465,7 @@ fn pump_results(
                         } else {
                             true
                         };
-                        st.insert_texture(res.key, texture);
+                        st.textures.insert(res.key, texture);
                         visible
                     }
                     None => false,

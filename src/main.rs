@@ -7,6 +7,7 @@ mod downloader;
 mod geo;
 mod persist;
 mod tile;
+mod texture_cache;
 mod ui;
 
 use crate::app_state::AppState;
