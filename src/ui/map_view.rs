@@ -212,6 +212,8 @@ mod imp {
         pub queue_label: RefCell<Option<gtk::Label>>,
         /// Last (zoom, pending) shown on the HUD, to skip redundant updates.
         pub last_hud: Cell<(u8, usize)>,
+        /// Accumulated (scaled) scroll delta; one whole unit == one zoom level.
+        pub scroll_accum: Cell<f64>,
     }
 
     impl Default for MapArea {
@@ -222,6 +224,7 @@ mod imp {
                 zoom_label: RefCell::new(None),
                 queue_label: RefCell::new(None),
                 last_hud: Cell::new((u8::MAX, usize::MAX)),
+                scroll_accum: Cell::new(0.0),
             }
         }
     }
@@ -237,6 +240,8 @@ mod imp {
 
     impl WidgetImpl for MapArea {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            #[cfg(feature = "bench")]
+            let _timer = crate::bench::SnapshotTimer::start();
             let obj = self.obj();
             let (Some(state), Some(downloader)) =
                 (self.state.borrow().clone(), self.downloader.borrow().clone())
@@ -375,21 +380,12 @@ pub fn build(
     {
         let drag = gtk::GestureDrag::new();
         let state_begin = state.clone();
-        drag.connect_drag_begin(move |_, _x, _y| {
-            let mut st = state_begin.borrow_mut();
-            st.note_activity();
-            st.drag_start_center = st.map.center_world();
-        });
+        drag.connect_drag_begin(move |_, _x, _y| drag_begin(&state_begin));
         let state_update = state.clone();
         let area_weak = area.downgrade();
         drag.connect_drag_update(move |_, offset_x, offset_y| {
             let Some(area) = area_weak.upgrade() else { return };
-            let mut st = state_update.borrow_mut();
-            st.note_activity();
-            let (sx, sy) = st.drag_start_center;
-            st.map.set_center_world(sx - offset_x, sy - offset_y);
-            drop(st);
-            area.queue_draw();
+            drag_update(&state_update, &area, offset_x, offset_y);
         });
         area.add_controller(drag);
     }
@@ -398,61 +394,23 @@ pub fn build(
     {
         let motion = gtk::EventControllerMotion::new();
         let state = state.clone();
-        motion.connect_motion(move |_, x, y| {
-            let mut st = state.borrow_mut();
-            st.last_pointer = (x, y);
-            st.note_activity();
-        });
+        motion.connect_motion(move |_, x, y| pointer_motion(&state, x, y));
         area.add_controller(motion);
     }
 
     // --- Zoom (scroll wheel) ---------------------------------------------
     {
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let scroll_ctl = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let state = state.clone();
         let downloader = downloader.clone();
         let area_weak = area.downgrade();
-        // Accumulated (scaled) scroll delta; one whole unit == one zoom level.
-        let accum = Rc::new(Cell::new(0.0f64));
-        scroll.connect_scroll(move |_, _dx, dy| {
-            if dy == 0.0 {
-                return gtk::glib::Propagation::Proceed;
-            }
+        scroll_ctl.connect_scroll(move |_, _dx, dy| {
             let Some(area) = area_weak.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
             };
-            let mut st = state.borrow_mut();
-            st.note_activity();
-            let sens = st.config.general.scroll_sensitivity.clamp(0.05, 10.0);
-            let (w, h) = (area.width() as f64, area.height() as f64);
-            let (px, py) = st.last_pointer;
-            let mut acc = accum.get() + dy * sens;
-            let mut changed = false;
-            // Scroll up (dy < 0) zooms in; down zooms out.
-            while acc <= -1.0 {
-                acc += 1.0;
-                let nz = (st.map.zoom + 1).min(st.max_zoom());
-                st.map.zoom_around(px, py, w, h, nz);
-                changed = true;
-            }
-            while acc >= 1.0 {
-                acc -= 1.0;
-                let nz = st.map.zoom.saturating_sub(1);
-                st.map.zoom_around(px, py, w, h, nz);
-                changed = true;
-            }
-            accum.set(acc);
-            if changed {
-                // The old zoom's queued tiles are useless now; drop them and
-                // let the redraw re-request the current view (served first).
-                st.inflight.clear();
-                drop(st);
-                downloader.clear_queue();
-                area.queue_draw();
-            }
-            gtk::glib::Propagation::Stop
+            scroll(&state, &area, &downloader, dy)
         });
-        area.add_controller(scroll);
+        area.add_controller(scroll_ctl);
     }
 
     // --- Pinch-to-zoom (trackpad/touch) -----------------------------------
@@ -463,45 +421,17 @@ pub fn build(
         let area_weak = area.downgrade();
         gzoom.connect_scale_changed(move |_, scale| {
             let Some(area) = area_weak.upgrade() else { return };
-            let mut st = state_scale.borrow_mut();
-            st.note_activity();
-            if !st.config.general.pinch_zoom_enabled {
-                return;
-            }
-            let sens = st.config.general.pinch_zoom_sensitivity.clamp(0.05, 10.0);
-            let max_zoom = st.max_zoom() as f64;
-            let delta = scale.log2() * sens;
-            let target = (st.map.zoom as f64 + delta).clamp(0.0, max_zoom);
-            st.map.zoom_frac = target - st.map.zoom as f64;
-            drop(st);
-            area.queue_draw();
+            pinch_scale(&state_scale, &area, scale);
         });
 
         // Snap to the nearest integer zoom level once the gesture ends (or is
-        // cancelled, e.g. a third finger touches down): re-fetch tiles at
-        // that level and drop the transient scale transform.
+        // cancelled, e.g. a third finger touches down).
         let state_end = state.clone();
         let area_weak = area.downgrade();
         let downloader_end = downloader.clone();
         let snap: Rc<dyn Fn()> = Rc::new(move || {
             let Some(area) = area_weak.upgrade() else { return };
-            let mut st = state_end.borrow_mut();
-            if st.map.zoom_frac == 0.0 {
-                return;
-            }
-            let (w, h) = (area.width() as f64, area.height() as f64);
-            let max_zoom = st.max_zoom();
-            let nz = (st.map.zoom as f64 + st.map.zoom_frac)
-                .round()
-                .clamp(0.0, max_zoom as f64) as u8;
-            st.map.zoom_frac = 0.0;
-            if nz != st.map.zoom {
-                st.map.zoom_around(w / 2.0, h / 2.0, w, h, nz);
-                st.inflight.clear();
-                drop(st);
-                downloader_end.clear_queue();
-            }
-            area.queue_draw();
+            pinch_end(&state_end, &area, &downloader_end);
         });
         {
             let snap = snap.clone();
@@ -516,4 +446,116 @@ pub fn build(
     }
 
     area
+}
+
+// --- Input handlers ------------------------------------------------------
+//
+// The bodies of the gesture/controller callbacks above, kept as plain
+// functions so the benchmark driver (`crate::bench`) can replay input through
+// exactly the same code paths.
+
+/// Start of a drag gesture: remember where the map centre was.
+pub fn drag_begin(state: &SharedState) {
+    let mut st = state.borrow_mut();
+    st.note_activity();
+    st.drag_start_center = st.map.center_world();
+}
+
+/// Drag gesture moved to `offset` (screen px) from where it began.
+pub fn drag_update(state: &SharedState, area: &MapArea, offset_x: f64, offset_y: f64) {
+    let mut st = state.borrow_mut();
+    st.note_activity();
+    let (sx, sy) = st.drag_start_center;
+    st.map.set_center_world(sx - offset_x, sy - offset_y);
+    drop(st);
+    area.queue_draw();
+}
+
+/// Pointer moved over the map (anchors scroll zoom).
+pub fn pointer_motion(state: &SharedState, x: f64, y: f64) {
+    let mut st = state.borrow_mut();
+    st.last_pointer = (x, y);
+    st.note_activity();
+}
+
+/// Vertical scroll by `dy`: zoom around the last pointer position.
+pub fn scroll(
+    state: &SharedState,
+    area: &MapArea,
+    downloader: &Downloader,
+    dy: f64,
+) -> glib::Propagation {
+    if dy == 0.0 {
+        return glib::Propagation::Proceed;
+    }
+    let accum = &area.imp().scroll_accum;
+    let mut st = state.borrow_mut();
+    st.note_activity();
+    let sens = st.config.general.scroll_sensitivity.clamp(0.05, 10.0);
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    let (px, py) = st.last_pointer;
+    let mut acc = accum.get() + dy * sens;
+    let mut changed = false;
+    // Scroll up (dy < 0) zooms in; down zooms out.
+    while acc <= -1.0 {
+        acc += 1.0;
+        let nz = (st.map.zoom + 1).min(st.max_zoom());
+        st.map.zoom_around(px, py, w, h, nz);
+        changed = true;
+    }
+    while acc >= 1.0 {
+        acc -= 1.0;
+        let nz = st.map.zoom.saturating_sub(1);
+        st.map.zoom_around(px, py, w, h, nz);
+        changed = true;
+    }
+    accum.set(acc);
+    if changed {
+        // The old zoom's queued tiles are useless now; drop them and
+        // let the redraw re-request the current view (served first).
+        st.inflight.clear();
+        drop(st);
+        downloader.clear_queue();
+        area.queue_draw();
+    }
+    glib::Propagation::Stop
+}
+
+/// Pinch gesture scale changed: render at a transient fractional zoom.
+/// No new tiles are fetched mid-gesture.
+pub fn pinch_scale(state: &SharedState, area: &MapArea, scale: f64) {
+    let mut st = state.borrow_mut();
+    st.note_activity();
+    if !st.config.general.pinch_zoom_enabled {
+        return;
+    }
+    let sens = st.config.general.pinch_zoom_sensitivity.clamp(0.05, 10.0);
+    let max_zoom = st.max_zoom() as f64;
+    let delta = scale.log2() * sens;
+    let target = (st.map.zoom as f64 + delta).clamp(0.0, max_zoom);
+    st.map.zoom_frac = target - st.map.zoom as f64;
+    drop(st);
+    area.queue_draw();
+}
+
+/// Pinch gesture ended: snap to the nearest integer zoom level, re-fetch
+/// tiles at that level and drop the transient scale transform.
+pub fn pinch_end(state: &SharedState, area: &MapArea, downloader: &Downloader) {
+    let mut st = state.borrow_mut();
+    if st.map.zoom_frac == 0.0 {
+        return;
+    }
+    let (w, h) = (area.width() as f64, area.height() as f64);
+    let max_zoom = st.max_zoom();
+    let nz = (st.map.zoom as f64 + st.map.zoom_frac)
+        .round()
+        .clamp(0.0, max_zoom as f64) as u8;
+    st.map.zoom_frac = 0.0;
+    if nz != st.map.zoom {
+        st.map.zoom_around(w / 2.0, h / 2.0, w, h, nz);
+        st.inflight.clear();
+        drop(st);
+        downloader.clear_queue();
+    }
+    area.queue_draw();
 }

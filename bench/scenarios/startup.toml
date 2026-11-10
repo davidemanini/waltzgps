@@ -1,0 +1,16 @@
+# Start up at a fixed view, load the visible tiles, then sit idle.
+# The `startup` phase is launch → view loaded; `run` measures idle cost.
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 13
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "wait"
+ms = 3000

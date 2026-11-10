@@ -1,0 +1,29 @@
+# Switch between the two maps back and forth at a fixed view.
+
+repeat = 5
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 13
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "provider"
+index = 1
+
+[[steps]]
+action = "wait"
+ms = 250
+
+[[steps]]
+action = "provider"
+index = 0
+
+[[steps]]
+action = "wait"
+ms = 250

@@ -1,0 +1,61 @@
+# Drag the map around a square, then pan with the arrow keys.
+
+repeat = 3
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 14
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "drag"
+dx = -600.0
+dy = 0.0
+duration_ms = 500
+
+[[steps]]
+action = "drag"
+dx = 0.0
+dy = -400.0
+duration_ms = 400
+
+[[steps]]
+action = "drag"
+dx = 600.0
+dy = 0.0
+duration_ms = 500
+
+[[steps]]
+action = "drag"
+dx = 0.0
+dy = 400.0
+duration_ms = 400
+
+[[steps]]
+action = "key"
+name = "Right"
+count = 6
+interval_ms = 60
+
+[[steps]]
+action = "key"
+name = "Down"
+count = 4
+interval_ms = 60
+
+[[steps]]
+action = "key"
+name = "Left"
+count = 6
+interval_ms = 60
+
+[[steps]]
+action = "key"
+name = "Up"
+count = 4
+interval_ms = 60

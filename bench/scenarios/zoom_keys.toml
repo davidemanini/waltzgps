@@ -1,0 +1,25 @@
+# Keyboard zoom (`i` / `o`) around the viewport centre.
+
+repeat = 3
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 11
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "key"
+name = "i"
+count = 5
+interval_ms = 200
+
+[[steps]]
+action = "key"
+name = "o"
+count = 5
+interval_ms = 200

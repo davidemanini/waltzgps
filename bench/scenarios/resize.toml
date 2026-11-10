@@ -1,0 +1,62 @@
+# Resize the window: grow, shrink, a quick wiggle, then back to the start.
+
+# Floating 800x600 window (desktop shell) instead of kiosk fullscreen.
+window = [800, 600]
+output = [1920, 1200]
+repeat = 3
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 13
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "resize"
+width = 1600
+height = 1000
+duration_ms = 700
+
+[[steps]]
+action = "resize"
+width = 640
+height = 480
+duration_ms = 700
+
+[[steps]]
+action = "resize"
+width = 690
+height = 530
+duration_ms = 100
+
+[[steps]]
+action = "resize"
+width = 640
+height = 480
+duration_ms = 100
+
+[[steps]]
+action = "resize"
+width = 690
+height = 530
+duration_ms = 100
+
+[[steps]]
+action = "resize"
+width = 640
+height = 480
+duration_ms = 100
+
+[[steps]]
+action = "resize"
+width = 800
+height = 600
+duration_ms = 300
+
+[[steps]]
+action = "wait"
+ms = 200

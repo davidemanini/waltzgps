@@ -1,0 +1,23 @@
+# WaltzGPS configuration used by the benchmarks. `bench/run.py` substitutes
+# @CACHE_DIR@ with the absolute path of the persistent tile cache.
+
+[general]
+scroll_sensitivity = 1.0
+pinch_zoom_enabled = true
+pinch_zoom_sensitivity = 1.0
+
+[[providers]]
+name = "OpenStreetMap"
+url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+max_zoom = 19
+
+[[providers]]
+name = "OpenTopoMap"
+url = "https://a.tile.opentopomap.org/{z}/{x}/{y}.png"
+max_zoom = 17
+
+[cache]
+directory = "@CACHE_DIR@"
+# Never evict: the cache must stay complete between benchmark sessions.
+max_size_mb = 0
+max_age_days = 0

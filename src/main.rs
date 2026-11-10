@@ -1,6 +1,8 @@
 //! WaltzGPS — a GTK4 Tile Map Service / Web-Mercator map viewer.
 
 mod app_state;
+#[cfg(feature = "bench")]
+mod bench;
 mod cache;
 mod config;
 mod downloader;
@@ -29,6 +31,17 @@ struct Cli {
     /// Path to the configuration file
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Replay a benchmark scenario, report statistics on stdout and quit
+    #[cfg(feature = "bench")]
+    #[arg(long, value_name = "PATH")]
+    bench_script: Option<PathBuf>,
+
+    /// With --bench-script: let downloads finish after every event, to
+    /// fill the tile cache for later measured runs
+    #[cfg(feature = "bench")]
+    #[arg(long, requires = "bench_script")]
+    bench_warmup: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,6 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = cli.config.unwrap_or_else(Config::default_path);
     let config = Rc::new(Config::load(&config_path)?);
     let config_path = Rc::new(config_path);
+    #[cfg(feature = "bench")]
+    let bench = cli.bench_script.map(|path| (path, cli.bench_warmup));
 
     let app = gtk::Application::builder().application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -63,7 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = AppState::new(config, saved, config_path);
 
 
-        ui::window::build_ui(app, state, downloader);
+        let _ui = ui::window::build_ui(app, state, downloader);
+        #[cfg(feature = "bench")]
+        if let Some((path, warmup)) = &bench {
+            bench::start(app, _ui, path, *warmup);
+        }
     });
 
     // Don't let GTK parse our own CLI arguments.

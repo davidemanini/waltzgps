@@ -21,7 +21,17 @@ const IDLE_THRESHOLD_SECS: u64 = 30;
 /// Target cache size when idle eviction runs (tiles are thinned to this count).
 const IDLE_TARGET_TILES: usize = 128;
 
-pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downloader>) {
+/// Handles to the main pieces of the UI, for callers that drive it
+/// programmatically (the benchmark driver).
+#[cfg_attr(not(feature = "bench"), allow(dead_code))]
+pub struct UiHandles {
+    pub window: gtk::ApplicationWindow,
+    pub area: MapArea,
+    pub state: SharedState,
+    pub downloader: Rc<Downloader>,
+}
+
+pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downloader>) -> UiHandles {
     install_css();
 
     // HUD widgets, refreshed from the draw function and the result pump.
@@ -67,9 +77,10 @@ pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downl
     install_keyboard(&window, &state, &area, &downloader);
     install_state_persistence(&window, &state);
     install_idle_eviction(&state);
-    pump_results(state, area, downloader, queue_label);
+    pump_results(state.clone(), area.clone(), downloader.clone(), queue_label);
 
     window.present();
+    UiHandles { window, area, state, downloader }
 }
 
 /// Save the map position on close and periodically (so it survives a crash).
@@ -332,35 +343,45 @@ fn install_keyboard(
     let downloader = downloader.clone();
     let window_for_closure = window.clone();
     keys.connect_key_pressed(move |_, keyval, _code, _mods| {
-        let window = &window_for_closure;
-        state.borrow_mut().note_activity();
-        match keyval {
-            Key::Up => pan(&state, &area, 0.0, -PAN_STEP),
-            Key::Down => pan(&state, &area, 0.0, PAN_STEP),
-            Key::Left => pan(&state, &area, -PAN_STEP, 0.0),
-            Key::Right => pan(&state, &area, PAN_STEP, 0.0),
-            Key::i | Key::I => zoom_center(&state, &area, &downloader, true),
-            Key::o | Key::O => zoom_center(&state, &area, &downloader, false),
-            _ => {
-                if let Some(idx) = digit_index(keyval) {
-                    if idx < state.borrow().config.providers.len() {
-                        // `activate_action` exists on both WidgetExt and
-                        // ActionGroupExt; the "provider" action lives on the
-                        // window's own action group, so use the latter.
-                        gtk::prelude::ActionGroupExt::activate_action(
-                            window,
-                            "provider",
-                            Some(&(idx as i32).to_variant()),
-                        );
-                    }
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
-            }
-        }
-        glib::Propagation::Stop
+        handle_key(&window_for_closure, &state, &area, &downloader, keyval)
     });
     window.add_controller(keys);
+}
+
+/// Handle one key press on the main window.
+pub(crate) fn handle_key(
+    window: &gtk::ApplicationWindow,
+    state: &SharedState,
+    area: &MapArea,
+    downloader: &Rc<Downloader>,
+    keyval: Key,
+) -> glib::Propagation {
+    state.borrow_mut().note_activity();
+    match keyval {
+        Key::Up => pan(state, area, 0.0, -PAN_STEP),
+        Key::Down => pan(state, area, 0.0, PAN_STEP),
+        Key::Left => pan(state, area, -PAN_STEP, 0.0),
+        Key::Right => pan(state, area, PAN_STEP, 0.0),
+        Key::i | Key::I => zoom_center(state, area, downloader, true),
+        Key::o | Key::O => zoom_center(state, area, downloader, false),
+        _ => {
+            if let Some(idx) = digit_index(keyval) {
+                if idx < state.borrow().config.providers.len() {
+                    // `activate_action` exists on both WidgetExt and
+                    // ActionGroupExt; the "provider" action lives on the
+                    // window's own action group, so use the latter.
+                    gtk::prelude::ActionGroupExt::activate_action(
+                        window,
+                        "provider",
+                        Some(&(idx as i32).to_variant()),
+                    );
+                }
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+    }
+    glib::Propagation::Stop
 }
 
 /// Map digit keys `1`..=`9` to zero-based provider indices.
@@ -442,7 +463,12 @@ fn pump_results(
             let (redraw, pending) = {
                 let mut st = state.borrow_mut();
                 st.inflight.remove(&res.key);
-                let redraw = match res.data.and_then(|bytes| map_view::decode_texture(&bytes)) {
+                #[cfg(feature = "bench")]
+                let bench_timer = crate::bench::DecodeTimer::start(res.data.is_some());
+                let texture = res.data.and_then(|bytes| map_view::decode_texture(&bytes));
+                #[cfg(feature = "bench")]
+                bench_timer.finish(texture.is_some());
+                let redraw = match texture {
                     Some(texture) => {
                         let (w, h) = (area.width() as f64, area.height() as f64);
                         let tile = res.key.tile;

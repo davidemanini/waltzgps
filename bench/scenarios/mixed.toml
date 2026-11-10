@@ -1,0 +1,61 @@
+# A short realistic session: drag, wheel zoom, pinch, switch maps, keys.
+
+[[setup]]
+action = "goto"
+lon = 16.3686
+lat = 48.2068
+zoom = 12
+provider = 0
+
+[[setup]]
+action = "settle"
+
+[[steps]]
+action = "drag"
+dx = -300.0
+dy = 150.0
+duration_ms = 400
+
+[[steps]]
+action = "scroll"
+dy = -1.0
+count = 2
+interval_ms = 200
+
+[[steps]]
+action = "provider"
+index = 1
+
+[[steps]]
+action = "wait"
+ms = 300
+
+[[steps]]
+action = "drag"
+dx = 250.0
+dy = -100.0
+duration_ms = 400
+
+[[steps]]
+action = "pinch"
+scale_to = 0.5
+duration_ms = 400
+
+[[steps]]
+action = "key"
+name = "Left"
+count = 3
+interval_ms = 80
+
+[[steps]]
+action = "provider"
+index = 0
+
+[[steps]]
+action = "scroll"
+dy = 1.0
+count = 1
+
+[[steps]]
+action = "wait"
+ms = 300

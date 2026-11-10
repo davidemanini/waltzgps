@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stand-in for curl, first on PATH during benchmark runs. Every call is a
+# disk-cache miss, so it is logged. With WALTZGPS_BENCH_NET=1 (warming the
+# cache) the real curl runs; otherwise the fetch fails, keeping the network
+# out of measured runs.
+[ -n "$WALTZGPS_BENCH_CURL_LOG" ] && echo "$@" >> "$WALTZGPS_BENCH_CURL_LOG"
+if [ "$WALTZGPS_BENCH_NET" = 1 ]; then
+    exec "$WALTZGPS_REAL_CURL" "$@"
+fi
+exit 7
