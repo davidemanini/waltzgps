@@ -61,9 +61,11 @@ pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downl
         .default_height(768)
         .child(&overlay)
         .build();
-    // No titlebar or window-manager decorations: the map fills the whole
-    // window and the floating menu/quit buttons take their place.
-    window.set_decorated(false);
+    // No custom titlebar is set, so GTK asks the compositor for server-side
+    // decorations (xdg-decoration on Wayland; the WM draws them on X11). GTK
+    // falls back to its own client-side titlebar only if the compositor
+    // doesn't support that protocol.
+    window.set_decorated(true);
 
     let layer_action = install_actions(&window, &state, &area, &downloader);
     overlay.add_overlay(&build_controls(
