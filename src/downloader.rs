@@ -14,7 +14,7 @@
 //! workers only ever *read* the memoized result; see [`resolve_key`].
 
 use crate::cache::Cache;
-use crate::config::{ApiKeySource, Provider};
+use crate::config::{ApiKeySource, Header, Provider};
 use crate::tile::TileId;
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use std::cell::RefCell;
@@ -32,10 +32,12 @@ const TIMEOUT_SECS: &str = "20";
 /// config changes), so this backoff only guards the failure path.
 const KEY_FAILED_BACKOFF: Duration = Duration::from_secs(15);
 
-/// Identifies a tile *and* the provider it belongs to.
+/// Identifies a tile *and* the provider and mapset it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     pub provider: usize,
+    /// Index into the provider's `mapsets` (always 0 for a single-map one).
+    pub mapset: usize,
     pub tile: TileId,
 }
 
@@ -143,9 +145,13 @@ impl Downloader {
                 // Copy the provider out and release the lock before any network
                 // I/O so config edits never block on a download.
                 let provider = providers.lock().unwrap().get(key.provider).cloned();
-                let data = match provider {
-                    None => None,
-                    Some(provider) => match cache.get(&provider.name, key.tile) {
+                // A provider with mapsets but none at this index is as stale
+                // as a missing provider.
+                let provider =
+                    provider.filter(|p| p.mapsets.is_empty() || key.mapset < p.mapsets.len());
+                let data = provider.and_then(|provider| {
+                    let mapset = provider.mapset_id(key.mapset);
+                    match cache.get(&provider.name, mapset, key.tile) {
                         // Cache hit: never needs the API key at all, regardless
                         // of whether it's configured, unresolved, or failing.
                         Some(bytes) => Some(bytes),
@@ -157,14 +163,14 @@ impl Downloader {
                         None => match resolve_key(&key_cache, key.provider, &provider) {
                             KeyState::Failed => None, // skip curl entirely
                             KeyState::NotNeeded => {
-                                fetch_and_cache(&cache, &provider, key.tile, None)
+                                fetch_and_cache(&cache, &provider, mapset, key.tile, None)
                             }
                             KeyState::Ready(k) => {
-                                fetch_and_cache(&cache, &provider, key.tile, Some(&k))
+                                fetch_and_cache(&cache, &provider, mapset, key.tile, Some(&k))
                             }
                         },
-                    },
-                };
+                    }
+                });
                 if res_tx.unbounded_send(TileResult { key, data }).is_err() {
                     break; // UI gone
                 }
@@ -212,17 +218,25 @@ impl Downloader {
 fn fetch_and_cache(
     cache: &Cache,
     provider: &Provider,
+    mapset: Option<&str>,
     tile: TileId,
     api_key: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let bytes = fetch(provider, tile, api_key)?;
-    cache.put(&provider.name, tile, &bytes);
+    let bytes = fetch(provider, mapset, tile, api_key)?;
+    cache.put(&provider.name, mapset, tile, &bytes);
     Some(bytes)
 }
 
-/// Download a single tile with `curl`, returning its raw bytes.
-fn fetch(provider: &Provider, tile: TileId, api_key: Option<&str>) -> Option<Vec<u8>> {
-    let url = tile.url(provider, api_key);
+/// Download a single tile with `curl`, returning its raw bytes. Header
+/// values get the same `{api_key}` substitution as the URL, for providers
+/// that take the key as a header (e.g. `X-Mapy-Api-Key`).
+fn fetch(
+    provider: &Provider,
+    mapset: Option<&str>,
+    tile: TileId,
+    api_key: Option<&str>,
+) -> Option<Vec<u8>> {
+    let url = tile.url(provider, mapset, api_key);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-s", // silent
@@ -234,7 +248,7 @@ fn fetch(provider: &Provider, tile: TileId, api_key: Option<&str>) -> Option<Vec
         USER_AGENT,
     ]);
     for header in &provider.headers {
-        cmd.arg("-H").arg(format!("{}: {}", header.name, header.value));
+        cmd.arg("-H").arg(header_arg(header, api_key));
     }
     cmd.arg("--").arg(&url);
     let output = cmd.output().ok()?;
@@ -246,6 +260,11 @@ fn fetch(provider: &Provider, tile: TileId, api_key: Option<&str>) -> Option<Vec
         return None;
     }
     Some(output.stdout)
+}
+
+/// A `curl -H` argument for `header`, with `{api_key}` substituted.
+fn header_arg(header: &Header, api_key: Option<&str>) -> String {
+    format!("{}: {}", header.name, header.value.replace("{api_key}", api_key.unwrap_or("")))
 }
 
 /// Resolve (and memoize) a provider's API key. Never blocks the caller: a
@@ -324,6 +343,14 @@ fn read_key_source(src: &ApiKeySource) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_arg_substitutes_api_key() {
+        let h = Header { name: "X-Mapy-Api-Key".into(), value: "{api_key}".into() };
+        assert_eq!(header_arg(&h, Some("abc")), "X-Mapy-Api-Key: abc");
+        let plain = Header { name: "X-Custom".into(), value: "v".into() };
+        assert_eq!(header_arg(&plain, None), "X-Custom: v");
+    }
 
     #[test]
     fn reads_literal_source() {

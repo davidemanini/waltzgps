@@ -17,12 +17,13 @@ impl TileId {
 
     /// Fill the provider's URL template with this tile's coordinates.
     ///
-    /// Supports `{z}`/`{x}`/`{y}`/`{api_key}` placeholders. When the provider
-    /// is a TMS source (`tms = true`) the Y axis is flipped relative to
-    /// XYZ/slippy-map. `api_key` is the already-resolved key value (or
-    /// `None` for providers that don't need one); callers must resolve it
-    /// themselves before building the URL.
-    pub fn url(&self, provider: &Provider, api_key: Option<&str>) -> String {
+    /// Supports `{z}`/`{x}`/`{y}`/`{mapset}`/`{api_key}` placeholders. When
+    /// the provider is a TMS source (`tms = true`) the Y axis is flipped
+    /// relative to XYZ/slippy-map. `mapset` is the selected mapset's id (or
+    /// `None` for a single-map provider). `api_key` is the already-resolved
+    /// key value (or `None` for providers that don't need one); callers must
+    /// resolve it themselves before building the URL.
+    pub fn url(&self, provider: &Provider, mapset: Option<&str>, api_key: Option<&str>) -> String {
         let y = if provider.tms {
             (1u32 << self.z) - 1 - self.y
         } else {
@@ -33,6 +34,7 @@ impl TileId {
             .replace("{z}", &self.z.to_string())
             .replace("{x}", &self.x.to_string())
             .replace("{y}", &y.to_string())
+            .replace("{mapset}", mapset.unwrap_or(""))
             .replace("{api_key}", api_key.unwrap_or(""))
     }
 }
@@ -49,7 +51,7 @@ mod tests {
     fn fills_xyz_placeholders() {
         let t = TileId::new(3, 4, 5);
         assert_eq!(
-            t.url(&provider("https://s/{z}/{x}/{y}.png", false), None),
+            t.url(&provider("https://s/{z}/{x}/{y}.png", false), None, None),
             "https://s/3/4/5.png"
         );
     }
@@ -59,7 +61,7 @@ mod tests {
         // At z=3 there are 8 rows (0..=7); TMS row for y=5 is 7-5 = 2.
         let t = TileId::new(3, 4, 5);
         assert_eq!(
-            t.url(&provider("https://s/{z}/{x}/{y}.png", true), None),
+            t.url(&provider("https://s/{z}/{x}/{y}.png", true), None, None),
             "https://s/3/4/2.png"
         );
     }
@@ -70,6 +72,7 @@ mod tests {
         assert_eq!(
             t.url(
                 &provider("https://s/{z}/{x}/{y}.png?key={api_key}", false),
+                None,
                 Some("abc123")
             ),
             "https://s/3/4/5.png?key=abc123"
@@ -80,8 +83,17 @@ mod tests {
     fn missing_api_key_substitutes_empty_string() {
         let t = TileId::new(3, 4, 5);
         assert_eq!(
-            t.url(&provider("https://s/{z}/{x}/{y}.png?key={api_key}", false), None),
+            t.url(&provider("https://s/{z}/{x}/{y}.png?key={api_key}", false), None, None),
             "https://s/3/4/5.png?key="
+        );
+    }
+
+    #[test]
+    fn fills_mapset_placeholder() {
+        let t = TileId::new(3, 4, 5);
+        assert_eq!(
+            t.url(&provider("https://s/{mapset}/256/{z}/{x}/{y}", false), Some("outdoor"), None),
+            "https://s/outdoor/256/3/4/5"
         );
     }
 }

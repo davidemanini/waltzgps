@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// A tile provider and its URL template.
+/// A tile provider: one URL template, API key and header set, serving one
+/// or more maps ("mapsets", e.g. basic/outdoor/aerial).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub name: String,
-    /// URL template using `{z}`/`{x}`/`{y}`/`{api_key}` placeholders.
+    /// URL template using `{z}`/`{x}`/`{y}`/`{api_key}`/`{mapset}`
+    /// placeholders. `{mapset}` must appear iff `mapsets` is non-empty.
     pub url: String,
     /// When true, use TMS Y-axis convention (flipped) instead of XYZ.
     #[serde(default)]
@@ -24,8 +26,27 @@ pub struct Provider {
     #[serde(default)]
     pub api_key_source: Option<ApiKeySource>,
     /// Extra HTTP headers sent with every tile request for this provider.
+    /// Header values may use the `{api_key}` placeholder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<Header>,
+    /// Maps selectable from this provider. Empty means the provider serves
+    /// a single map and its URL has no `{mapset}` placeholder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapsets: Vec<Mapset>,
+}
+
+/// One map served by a provider, selected by substituting `id` into the
+/// URL template's `{mapset}` placeholder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mapset {
+    /// Value substituted for `{mapset}`; also names the cache subdirectory.
+    pub id: String,
+    /// Display name; falls back to `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Overrides the provider's `max_zoom` for this mapset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zoom: Option<u8>,
 }
 
 impl Default for Provider {
@@ -37,7 +58,69 @@ impl Default for Provider {
             max_zoom: default_max_zoom(),
             api_key_source: None,
             headers: Vec::new(),
+            mapsets: Vec::new(),
         }
+    }
+}
+
+impl Provider {
+    /// Number of selectable maps: at least one, even without mapsets.
+    pub fn mapset_count(&self) -> usize {
+        self.mapsets.len().max(1)
+    }
+
+    /// The `{mapset}` value for mapset `i`, or `None` for a single-map
+    /// provider (or an out-of-range index).
+    pub fn mapset_id(&self, i: usize) -> Option<&str> {
+        self.mapsets.get(i).map(|m| m.id.as_str())
+    }
+
+    /// Display name of mapset `i` (its label, else its id).
+    pub fn mapset_label(&self, i: usize) -> Option<&str> {
+        self.mapsets.get(i).map(|m| m.label.as_deref().unwrap_or(&m.id))
+    }
+
+    /// Max zoom for mapset `i`: its own override, else the provider's.
+    pub fn max_zoom_for(&self, i: usize) -> u8 {
+        self.mapsets.get(i).and_then(|m| m.max_zoom).unwrap_or(self.max_zoom)
+    }
+
+    /// Check the provider on its own (name uniqueness is checked by
+    /// [`Config::validate`]). Returns a user-facing message on failure.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("A provider needs a name.".into());
+        }
+        let name = &self.name;
+        if self.url.trim().is_empty() {
+            return Err(format!("Provider '{name}' needs a URL template."));
+        }
+        if let Some(src) = &self.api_key_source {
+            let empty = match src {
+                ApiKeySource::Literal(s) => s.trim().is_empty(),
+                ApiKeySource::File(path) => path.as_os_str().is_empty(),
+                ApiKeySource::Command(cmd) => cmd.trim().is_empty(),
+            };
+            if empty {
+                return Err(format!("Provider '{name}' has an API key source with an empty value."));
+            }
+        }
+        let has_placeholder = self.url.contains("{mapset}");
+        if self.mapsets.is_empty() && has_placeholder {
+            return Err(format!("Provider '{name}' uses {{mapset}} in its URL but has no mapsets."));
+        }
+        if !self.mapsets.is_empty() && !has_placeholder {
+            return Err(format!("Provider '{name}' has mapsets but its URL lacks {{mapset}}."));
+        }
+        for (i, m) in self.mapsets.iter().enumerate() {
+            if m.id.trim().is_empty() {
+                return Err(format!("Provider '{name}' has a mapset without an id."));
+            }
+            if self.mapsets[..i].iter().any(|other| other.id == m.id) {
+                return Err(format!("Provider '{name}' has mapset '{}' twice.", m.id));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -168,24 +251,7 @@ impl Config {
         if path.exists() {
             let text = std::fs::read_to_string(path)?;
             let cfg: Config = toml::from_str(&text)?;
-            if cfg.providers.is_empty() {
-                return Err("config has no providers".into());
-            }
-            for p in &cfg.providers {
-                if let Some(src) = &p.api_key_source {
-                    let empty = match src {
-                        ApiKeySource::Literal(s) => s.trim().is_empty(),
-                        ApiKeySource::File(path) => path.as_os_str().is_empty(),
-                        ApiKeySource::Command(cmd) => cmd.trim().is_empty(),
-                    };
-                    if empty {
-                        return Err(
-                            format!("provider '{}' has an empty api_key_source value", p.name)
-                                .into(),
-                        );
-                    }
-                }
-            }
+            cfg.validate()?;
             Ok(cfg)
         } else {
             let cfg = Config::default();
@@ -204,12 +270,29 @@ impl Config {
         Ok(())
     }
 
-    /// Index of the configured default provider (falls back to 0).
-    pub fn provider_index(&self, provider: String) -> usize {
-        self.providers
-            .iter()
-            .position(|p| p.name == provider)
-            .unwrap_or(0)
+    /// Check every provider, and that there is at least one and their names
+    /// are unique (a name is both the cache directory and the persisted key).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.providers.is_empty() {
+            return Err("At least one provider is required.".into());
+        }
+        for (i, p) in self.providers.iter().enumerate() {
+            p.validate()?;
+            if self.providers[..i].iter().any(|other| other.name == p.name) {
+                return Err(format!("Provider name '{}' is used twice.", p.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// (provider, mapset) indices for the given names, falling back to the
+    /// first provider and/or its first mapset when not found.
+    pub fn layer_index(&self, provider: &str, mapset: &str) -> (usize, usize) {
+        let Some(p) = self.providers.iter().position(|p| p.name == provider) else {
+            return (0, 0);
+        };
+        let m = self.providers[p].mapsets.iter().position(|m| m.id == mapset).unwrap_or(0);
+        (p, m)
     }
 }
 
@@ -283,6 +366,78 @@ mod tests {
         assert!(matches!(back.api_key_source, Some(ApiKeySource::Command(c)) if c == "echo abc"));
     }
 
+    fn mapy() -> Provider {
+        Provider {
+            name: "mapy".into(),
+            url: "https://s/{mapset}/{z}/{x}/{y}".into(),
+            max_zoom: 19,
+            mapsets: vec![
+                Mapset { id: "basic".into(), label: None, max_zoom: None },
+                Mapset { id: "aerial".into(), label: Some("Aerial".into()), max_zoom: Some(20) },
+            ],
+            ..Provider::default()
+        }
+    }
+
+    #[test]
+    fn roundtrips_mapsets() {
+        let p = mapy();
+        let back = roundtrip(p.clone());
+        assert_eq!(back.mapsets, p.mapsets);
+    }
+
+    #[test]
+    fn mapset_helpers() {
+        let p = mapy();
+        assert_eq!(p.mapset_count(), 2);
+        assert_eq!(p.mapset_id(1), Some("aerial"));
+        assert_eq!(p.mapset_label(0), Some("basic"));
+        assert_eq!(p.mapset_label(1), Some("Aerial"));
+        assert_eq!(p.max_zoom_for(0), 19);
+        assert_eq!(p.max_zoom_for(1), 20);
+        let single = Config::default().providers[0].clone();
+        assert_eq!(single.mapset_count(), 1);
+        assert_eq!(single.mapset_id(0), None);
+        assert_eq!(single.max_zoom_for(0), single.max_zoom);
+    }
+
+    #[test]
+    fn validate_checks_mapset_placeholder_and_ids() {
+        assert!(mapy().validate().is_ok());
+        let mut no_placeholder = mapy();
+        no_placeholder.url = "https://s/{z}/{x}/{y}".into();
+        assert!(no_placeholder.validate().is_err());
+        let mut no_mapsets = mapy();
+        no_mapsets.mapsets.clear();
+        assert!(no_mapsets.validate().is_err());
+        let mut empty_id = mapy();
+        empty_id.mapsets[0].id = " ".into();
+        assert!(empty_id.validate().is_err());
+        let mut dup = mapy();
+        dup.mapsets[1].id = "basic".into();
+        assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn config_validate_rejects_duplicate_names() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+        cfg.providers[1].name = cfg.providers[0].name.clone();
+        assert!(cfg.validate().is_err());
+        cfg.providers.clear();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn layer_index_falls_back() {
+        let mut cfg = Config::default();
+        cfg.providers.push(mapy());
+        assert_eq!(cfg.layer_index("mapy", "aerial"), (2, 1));
+        assert_eq!(cfg.layer_index("mapy", "gone"), (2, 0));
+        assert_eq!(cfg.layer_index("OpenTopoMap", ""), (1, 0));
+        assert_eq!(cfg.layer_index("gone", "aerial"), (0, 0));
+    }
+
     #[test]
     fn provider_without_api_key_source_omits_it() {
         let p = Provider {
@@ -290,8 +445,10 @@ mod tests {
             url: "https://s/{z}/{x}/{y}.png".into(),
             ..Provider::default()
         };
+        assert!(!toml::to_string_pretty(&p).unwrap().contains("mapsets"));
         let back = roundtrip(p);
         assert!(back.api_key_source.is_none());
         assert!(back.headers.is_empty());
+        assert!(back.mapsets.is_empty());
     }
 }

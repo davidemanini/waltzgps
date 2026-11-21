@@ -17,6 +17,9 @@ pub struct MapPersist {
     pub lat: f64,
     pub zoom: u8,
     pub provider: String,
+    /// Mapset id within `provider`; empty for a single-map provider.
+    #[serde(default)]
+    pub mapset: String,
 }
 
 impl MapPersist {
@@ -59,6 +62,7 @@ impl Default for MapPersist {
 	    lat: 48.2068,
 	    zoom: 12,
 	    provider: "OpenStreetMap".into(),
+	    mapset: String::new(),
 	}
     }
 }

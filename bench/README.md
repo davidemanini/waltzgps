@@ -113,13 +113,13 @@ the `startup` phase. The `[[steps]]` list then runs `repeat` times in the
 
 | action | fields |
 |---|---|
-| `goto` | `lon`, `lat`, `zoom`, `provider` (optional index) |
+| `goto` | `lon`, `lat`, `zoom`, `provider` (optional index), `mapset` (index, default 0) |
 | `drag` | `dx`, `dy` (px), `duration_ms` |
 | `scroll` | `dy` (per event; −1 = one notch in), `count`, `interval_ms`, `x`, `y` (pointer, default centre) |
 | `resize` | `width`, `height`, `duration_ms`: resize the window gradually (needs `window`) |
 | `pinch` | `scale_to` (2 = one level in), `duration_ms`; released at the end |
 | `key` | `name` (GDK name: `Left`, `i`, `2`, …), `count`, `interval_ms` |
-| `provider` | `index` |
+| `provider` | `index`, `mapset` (index, default 0) |
 | `wait` | `ms` |
 | `settle` | `timeout_ms` (optional): wait until no downloads are pending |
 | `mark` | `name`: start a new phase, reported separately |

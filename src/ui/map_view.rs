@@ -104,7 +104,7 @@ fn append_hidpi_composite(
     dst_y: f64,
     filter: ScalingFilter,
 ) -> bool {
-    let TileKey { provider, tile } = key;
+    let tile = key.tile;
     let cz = match tile.z.checked_add(1) {
         Some(cz) => cz,
         None => return false,
@@ -115,7 +115,7 @@ fn append_hidpi_composite(
     let mut children: [Option<Texture>; 4] = [None, None, None, None];
     let mut all_present = true;
     for (i, (ox, oy)) in offsets.iter().enumerate() {
-        let ckey = TileKey { provider, tile: TileId::new(cz, cx0 + ox, cy0 + oy) };
+        let ckey = TileKey { tile: TileId::new(cz, cx0 + ox, cy0 + oy), ..key };
         match st.textures.get(&ckey) {
             Some(texture) => children[i] = Some(texture),
             None => {
@@ -167,15 +167,12 @@ fn append_ancestor_fallback(
     dst_y: f64,
     filter: ScalingFilter,
 ) -> bool {
-    let TileKey { provider, tile } = key;
+    let tile = key.tile;
     for n in 1..=4u8 {
         if tile.z < n {
             break;
         }
-        let akey = TileKey {
-            provider,
-            tile: TileId::new(tile.z - n, tile.x >> n, tile.y >> n),
-        };
+        let akey = TileKey { tile: TileId::new(tile.z - n, tile.x >> n, tile.y >> n), ..key };
         if let Some(texture) = st.textures.get(&akey) {
             let scale = (1u32 << n) as f64;
             let mask = (1u32 << n) - 1;
@@ -255,7 +252,7 @@ mod imp {
             let (w, h) = (width as f64, height as f64);
 
             let mut st = state.borrow_mut();
-            let provider = st.active_provider;
+            let (provider, mapset) = (st.active_provider, st.active_mapset);
             let z = st.map.zoom;
             let zoom_frac = st.map.zoom_frac;
             // HiDPI: composite from zoom+1 tiles (4 native-resolution tiles
@@ -301,7 +298,7 @@ mod imp {
                     }
                     let wrapped_x = tx.rem_euclid(ntiles) as u32;
                     let tile = TileId::new(z, wrapped_x, ty as u32);
-                    let key = TileKey { provider, tile };
+                    let key = TileKey { provider, mapset, tile };
                     let dst_x = tx as f64 * TILE_SIZE - origin_x;
                     let dst_y = ty as f64 * TILE_SIZE - origin_y;
 

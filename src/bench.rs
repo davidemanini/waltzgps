@@ -55,8 +55,15 @@ fn default_interval() -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Step {
-    /// Jump to a position (and optionally a provider) instantly.
-    Goto { lon: f64, lat: f64, zoom: u8, provider: Option<usize> },
+    /// Jump to a position (and optionally a provider/mapset) instantly.
+    Goto {
+        lon: f64,
+        lat: f64,
+        zoom: u8,
+        provider: Option<usize>,
+        #[serde(default)]
+        mapset: usize,
+    },
     /// Drag the map by (`dx`, `dy`) screen px over `duration_ms`.
     Drag { dx: f64, dy: f64, duration_ms: u64 },
     /// `count` wheel events of `dy` each, with the pointer at (`x`, `y`)
@@ -84,8 +91,13 @@ enum Step {
         #[serde(default = "default_interval")]
         interval_ms: u64,
     },
-    /// Switch to the provider at zero-based `index`.
-    Provider { index: usize },
+    /// Switch to the provider at zero-based `index` (and its zero-based
+    /// `mapset`, default 0).
+    Provider {
+        index: usize,
+        #[serde(default)]
+        mapset: usize,
+    },
     /// Do nothing for `ms`.
     Wait { ms: u64 },
     /// Wait until every requested tile has arrived.
@@ -388,9 +400,9 @@ impl Driver {
         let ui = &self.ui;
         let elapsed_ms = (now - started) as f64 / 1000.0;
         match step {
-            Step::Goto { lon, lat, zoom, provider } => {
+            Step::Goto { lon, lat, zoom, provider, mapset } => {
                 if let Some(idx) = provider {
-                    activate_provider(ui, *idx);
+                    activate_layer(ui, *idx, *mapset);
                 }
                 {
                     let mut st = ui.state.borrow_mut();
@@ -457,8 +469,8 @@ impl Driver {
                     window::handle_key(&ui.window, &ui.state, &ui.area, &ui.downloader, key);
                 })
             }
-            Step::Provider { index } => {
-                activate_provider(ui, *index);
+            Step::Provider { index, mapset } => {
+                activate_layer(ui, *index, *mapset);
                 Poll::Done
             }
             Step::Wait { ms } => {
@@ -543,12 +555,24 @@ impl Driver {
     }
 }
 
-/// Switch provider through the window action, exactly like the menu and the
-/// digit keys do.
-fn activate_provider(ui: &UiHandles, idx: usize) {
-    if idx >= ui.state.borrow().config.providers.len() {
-        eprintln!("bench: no provider with index {idx}");
-        std::process::exit(2);
+/// Switch provider/mapset through the window action, exactly like the menu
+/// and the digit keys do.
+fn activate_layer(ui: &UiHandles, idx: usize, mapset: usize) {
+    let count = ui.state.borrow().config.providers.get(idx).map(|p| p.mapset_count());
+    match count {
+        None => {
+            eprintln!("bench: no provider with index {idx}");
+            std::process::exit(2);
+        }
+        Some(n) if mapset >= n => {
+            eprintln!("bench: provider {idx} has no mapset with index {mapset}");
+            std::process::exit(2);
+        }
+        Some(_) => {}
     }
-    gtk::prelude::ActionGroupExt::activate_action(&ui.window, "provider", Some(&(idx as i32).to_variant()));
+    gtk::prelude::ActionGroupExt::activate_action(
+        &ui.window,
+        "layer",
+        Some(&(idx as i32, mapset as i32).to_variant()),
+    );
 }

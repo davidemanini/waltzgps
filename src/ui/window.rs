@@ -65,13 +65,13 @@ pub fn build_ui(app: &gtk::Application, state: SharedState, downloader: Rc<Downl
     // window and the floating menu/quit buttons take their place.
     window.set_decorated(false);
 
-    let provider_action = install_actions(&window, &state, &area, &downloader);
+    let layer_action = install_actions(&window, &state, &area, &downloader);
     overlay.add_overlay(&build_controls(
         &window,
         &state,
         &area,
         &downloader,
-        &provider_action,
+        &layer_action,
     ));
     install_context_menu(&state, &area);
     install_keyboard(&window, &state, &area, &downloader);
@@ -155,7 +155,7 @@ fn build_controls(
     state: &SharedState,
     area: &MapArea,
     downloader: &Rc<Downloader>,
-    provider_action: &gio::SimpleAction,
+    layer_action: &gio::SimpleAction,
 ) -> gtk::Box {
     // Provider radio section (rebuilt when the provider list changes) plus a
     // static section of editor/settings entries.
@@ -173,7 +173,7 @@ fn build_controls(
         let state = state.clone();
         let area = area.clone();
         let downloader = downloader.clone();
-        let provider_action = provider_action.clone();
+        let layer_action = layer_action.clone();
         Rc::new(move || {
             // Push the edited list to the worker pool and drop now-stale work
             // and decoded tiles (indices/URLs may have changed).
@@ -185,8 +185,7 @@ fn build_controls(
                 st.inflight.clear();
             }
             populate_provider_section(&provider_section, &state);
-            let idx = state.borrow().active_provider as i32;
-            provider_action.set_state(&idx.to_variant());
+            layer_action.set_state(&layer_variant(&state));
             area.queue_draw();
         })
     };
@@ -248,43 +247,64 @@ fn build_controls(
     controls
 }
 
-/// Fill (or refill) the provider radio section of the menu.
+/// Fill (or refill) the provider radio section of the menu: one item per
+/// single-map provider, a submenu of mapsets for the others.
 fn populate_provider_section(section: &gio::Menu, state: &SharedState) {
     section.remove_all();
     for (i, provider) in state.borrow().config.providers.iter().enumerate() {
-        let item = gio::MenuItem::new(Some(&provider.name), None);
-        item.set_action_and_target_value(Some("win.provider"), Some(&(i as i32).to_variant()));
-        section.append_item(&item);
+        let radio = |label: &str, mapset: usize| {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(
+                Some("win.layer"),
+                Some(&(i as i32, mapset as i32).to_variant()),
+            );
+            item
+        };
+        if provider.mapsets.is_empty() {
+            section.append_item(&radio(&provider.name, 0));
+        } else {
+            let submenu = gio::Menu::new();
+            for j in 0..provider.mapsets.len() {
+                submenu.append_item(&radio(provider.mapset_label(j).unwrap_or_default(), j));
+            }
+            section.append_submenu(Some(&provider.name), &submenu);
+        }
     }
 }
 
-/// Register the `provider` (stateful) and `show-coords` actions on the window.
-/// Returns the provider action so callers can sync its state with the menu.
+/// The active (provider, mapset) as the `layer` action's `(ii)` state.
+fn layer_variant(state: &SharedState) -> glib::Variant {
+    let st = state.borrow();
+    (st.active_provider as i32, st.active_mapset as i32).to_variant()
+}
+
+/// Register the `layer` (stateful) and `show-coords` actions on the window.
+/// Returns the layer action so callers can sync its state with the menu.
 fn install_actions(
     window: &gtk::ApplicationWindow,
     state: &SharedState,
     area: &MapArea,
     downloader: &Rc<Downloader>,
 ) -> gio::SimpleAction {
-    // Provider switching (radio-style stateful action, i32 target = index).
-    let initial = state.borrow().active_provider as i32;
-    let provider_action = gio::SimpleAction::new_stateful(
-        "provider",
-        Some(glib::VariantTy::INT32),
-        &initial.to_variant(),
+    // Provider/mapset switching (radio-style stateful action, `(ii)` target
+    // = (provider index, mapset index)).
+    let layer_action = gio::SimpleAction::new_stateful(
+        "layer",
+        Some(&<(i32, i32)>::static_variant_type()),
+        &layer_variant(state),
     );
     {
         let state = state.clone();
         let area = area.clone();
         let downloader = downloader.clone();
-        provider_action.connect_activate(move |action, param| {
-            if let Some(idx) = param.and_then(|v| v.get::<i32>()) {
-                set_provider(&state, &area, &downloader, idx as usize);
-                action.set_state(&idx.to_variant());
+        layer_action.connect_activate(move |action, param| {
+            if let Some((p, m)) = param.and_then(|v| v.get::<(i32, i32)>()) {
+                set_layer(&state, &area, &downloader, p as usize, m as usize);
+                action.set_state(&layer_variant(&state));
             }
         });
     }
-    window.add_action(&provider_action);
+    window.add_action(&layer_action);
 
     // Show coordinates of the last right-click.
     let coords_action = gio::SimpleAction::new("show-coords", None);
@@ -303,7 +323,7 @@ fn install_actions(
     }
     window.add_action(&coords_action);
 
-    provider_action
+    layer_action
 }
 
 /// Right-click popover on the map with a single "Show coordinates" item.
@@ -330,7 +350,8 @@ fn install_context_menu(state: &SharedState, area: &MapArea) {
     area.add_controller(click);
 }
 
-/// Arrow keys pan, `i`/`o` zoom, digit keys switch provider.
+/// Arrow keys pan, `i`/`o` zoom, digit keys switch provider (or cycle the
+/// current provider's mapsets).
 fn install_keyboard(
     window: &gtk::ApplicationWindow,
     state: &SharedState,
@@ -366,14 +387,26 @@ pub(crate) fn handle_key(
         Key::o | Key::O => zoom_center(state, area, downloader, false),
         _ => {
             if let Some(idx) = digit_index(keyval) {
-                if idx < state.borrow().config.providers.len() {
+                // The current provider's digit cycles to its next mapset;
+                // any other digit switches to that provider's first one.
+                let target = {
+                    let st = state.borrow();
+                    st.config.providers.get(idx).map(|p| {
+                        if idx == st.active_provider {
+                            (st.active_mapset + 1) % p.mapset_count()
+                        } else {
+                            0
+                        }
+                    })
+                };
+                if let Some(mapset) = target {
                     // `activate_action` exists on both WidgetExt and
-                    // ActionGroupExt; the "provider" action lives on the
+                    // ActionGroupExt; the "layer" action lives on the
                     // window's own action group, so use the latter.
                     gtk::prelude::ActionGroupExt::activate_action(
                         window,
-                        "provider",
-                        Some(&(idx as i32).to_variant()),
+                        "layer",
+                        Some(&(idx as i32, mapset as i32).to_variant()),
                     );
                 }
                 return glib::Propagation::Stop;
@@ -540,18 +573,26 @@ fn zoom_center(state: &SharedState, area: &MapArea, downloader: &Rc<Downloader>,
     area.queue_draw();
 }
 
-fn set_provider(state: &SharedState, area: &MapArea, downloader: &Rc<Downloader>, idx: usize) {
+fn set_layer(
+    state: &SharedState,
+    area: &MapArea,
+    downloader: &Rc<Downloader>,
+    provider: usize,
+    mapset: usize,
+) {
     let changed = {
         let mut st = state.borrow_mut();
-        if idx < st.config.providers.len() && idx != st.active_provider {
-            st.active_provider = idx;
-            // Clamp zoom to the new provider's maximum.
+        let valid = st.config.providers.get(provider).is_some_and(|p| mapset < p.mapset_count());
+        if valid && (provider, mapset) != (st.active_provider, st.active_mapset) {
+            st.active_provider = provider;
+            st.active_mapset = mapset;
+            // Clamp zoom to the new layer's maximum.
             let max_zoom = st.max_zoom();
             if st.map.zoom > max_zoom {
                 st.map.zoom = max_zoom;
             }
-            // Discard the previous provider's queued/pending requests so the
-            // new provider's current view is fetched first.
+            // Discard the previous layer's queued/pending requests so the
+            // new layer's current view is fetched first.
             st.inflight.clear();
             true
         } else {

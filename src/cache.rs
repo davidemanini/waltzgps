@@ -1,6 +1,7 @@
 //! On-disk tile cache with size- and age-based eviction.
 //!
-//! Layout: `<dir>/<provider>/<z>/<x>/<y>.png`. Safe to share across threads
+//! Layout: `<dir>/<provider>/<z>/<x>/<y>.png` for a single-map provider,
+//! `<dir>/<provider>/<mapset>/<z>/<x>/<y>.png` for one with mapsets. Safe to share across threads
 //! behind an `Arc` — the policy (directory/size/age) lives behind a `Mutex`
 //! so it can be swapped live via [`Cache::update_policy`] while workers are
 //! reading it; every method briefly locks to snapshot the policy, then does
@@ -59,17 +60,20 @@ impl Cache {
         (inner.dir.clone(), inner.max_size, inner.max_age)
     }
 
-    fn tile_path(dir: &Path, provider: &str, tile: TileId) -> PathBuf {
-        dir.join(sanitize(provider))
-            .join(tile.z.to_string())
+    fn tile_path(dir: &Path, provider: &str, mapset: Option<&str>, tile: TileId) -> PathBuf {
+        let mut path = dir.join(sanitize(provider));
+        if let Some(mapset) = mapset {
+            path.push(sanitize(mapset));
+        }
+        path.join(tile.z.to_string())
             .join(tile.x.to_string())
             .join(format!("{}.png", tile.y))
     }
 
     /// Return cached bytes for a tile if present and not expired.
-    pub fn get(&self, provider: &str, tile: TileId) -> Option<Vec<u8>> {
+    pub fn get(&self, provider: &str, mapset: Option<&str>, tile: TileId) -> Option<Vec<u8>> {
         let (dir, _, max_age) = self.snapshot();
-        let path = Self::tile_path(&dir, provider, tile);
+        let path = Self::tile_path(&dir, provider, mapset, tile);
         let meta = std::fs::metadata(&path).ok()?;
         if let Some(max_age) = max_age {
             if let Ok(modified) = meta.modified() {
@@ -83,9 +87,9 @@ impl Cache {
     }
 
     /// Store bytes for a tile, creating parent directories as needed.
-    pub fn put(&self, provider: &str, tile: TileId, bytes: &[u8]) {
+    pub fn put(&self, provider: &str, mapset: Option<&str>, tile: TileId, bytes: &[u8]) {
         let (dir, _, _) = self.snapshot();
-        let path = Self::tile_path(&dir, provider, tile);
+        let path = Self::tile_path(&dir, provider, mapset, tile);
         if let Some(parent) = path.parent() {
             if std::fs::create_dir_all(parent).is_err() {
                 return;
@@ -154,7 +158,7 @@ fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
     }
 }
 
-/// Replace path-hostile characters in a provider name.
+/// Replace path-hostile characters in a provider name or mapset id.
 fn sanitize(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -193,18 +197,18 @@ mod tests {
 
         let cache = Cache::new(&policy(&dir_a));
         let tile = TileId::new(3, 4, 5);
-        cache.put("osm", tile, b"tile-in-a");
-        assert_eq!(cache.get("osm", tile), Some(b"tile-in-a".to_vec()));
+        cache.put("osm", None, tile, b"tile-in-a");
+        assert_eq!(cache.get("osm", None, tile), Some(b"tile-in-a".to_vec()));
 
         cache.update_policy(&policy(&dir_b));
 
         // The new directory doesn't have this tile yet.
-        assert_eq!(cache.get("osm", tile), None);
-        cache.put("osm", tile, b"tile-in-b");
-        assert_eq!(cache.get("osm", tile), Some(b"tile-in-b".to_vec()));
+        assert_eq!(cache.get("osm", None, tile), None);
+        cache.put("osm", None, tile, b"tile-in-b");
+        assert_eq!(cache.get("osm", None, tile), Some(b"tile-in-b".to_vec()));
 
         // The old directory's file is left untouched, not migrated or deleted.
-        let old_path = Cache::tile_path(&dir_a, "osm", tile);
+        let old_path = Cache::tile_path(&dir_a, "osm", None, tile);
         assert_eq!(std::fs::read(&old_path).unwrap(), b"tile-in-a");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -217,8 +221,8 @@ mod tests {
 
         let cache = Cache::new(&policy(&dir));
         let tile = TileId::new(1, 1, 1);
-        cache.put("osm", tile, b"data");
-        assert!(cache.get("osm", tile).is_some());
+        cache.put("osm", None, tile, b"data");
+        assert!(cache.get("osm", None, tile).is_some());
 
         // Flip to a policy with "never expire" (0 = never), so the tile must
         // survive enforce_policy even though it's not brand new.
@@ -226,9 +230,20 @@ mod tests {
         never_expire.max_age_days = 0;
         cache.update_policy(&never_expire);
         cache.enforce_policy();
-        let path = Cache::tile_path(&dir, "osm", tile);
+        let path = Cache::tile_path(&dir, "osm", None, tile);
         assert!(path.exists(), "tile should survive with max_age_days = 0");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapset_gets_its_own_subdirectory() {
+        let dir = Path::new("/c");
+        let tile = TileId::new(3, 4, 5);
+        assert_eq!(Cache::tile_path(dir, "osm", None, tile), Path::new("/c/osm/3/4/5.png"));
+        assert_eq!(
+            Cache::tile_path(dir, "Mapy.com", Some("aerial"), tile),
+            Path::new("/c/Mapy_com/aerial/3/4/5.png")
+        );
     }
 }

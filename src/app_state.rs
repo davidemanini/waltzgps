@@ -22,6 +22,8 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub map: MapState,
     pub active_provider: usize,
+    /// Index into the active provider's mapsets (0 for a single-map one).
+    pub active_mapset: usize,
     /// Decoded tiles, uploaded once as GPU textures, ready to paint.
     pub textures: TextureCache,
     /// Tiles currently requested from the downloader (avoids duplicate fetches).
@@ -44,12 +46,14 @@ impl AppState {
 	    zoom: persist.zoom,
 	    zoom_frac: 0.0,
 	};
-        let active_provider = config.provider_index(persist.provider);
+        let (active_provider, active_mapset) =
+            config.layer_index(&persist.provider, &persist.mapset);
         Rc::new(RefCell::new(AppState {
             config,
             config_path,
             map,
             active_provider,
+            active_mapset,
             textures: TextureCache::new(TEXTURE_CAP),
             inflight: HashSet::new(),
             last_pointer: (0.0, 0.0),
@@ -76,6 +80,10 @@ impl AppState {
             lat: self.map.center_lat,
             zoom: self.map.zoom,
 	    provider: self.config.providers[self.active_provider].name.clone(),
+	    mapset: self.config.providers[self.active_provider]
+	        .mapset_id(self.active_mapset)
+	        .unwrap_or_default()
+	        .to_string(),
         }
     }
 
@@ -84,12 +92,12 @@ impl AppState {
         self.map_persist().save(&self.state_path());
     }
 
-    /// Max zoom permitted by the active provider.
+    /// Max zoom permitted by the active provider and mapset.
     pub fn max_zoom(&self) -> u8 {
         self.config
             .providers
             .get(self.active_provider)
-            .map(|p| p.max_zoom)
+            .map(|p| p.max_zoom_for(self.active_mapset))
             .unwrap_or(19)
     }
 

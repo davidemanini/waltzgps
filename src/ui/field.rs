@@ -2,14 +2,13 @@
 //!
 //! A `Field<T>` pairs a label with a getter/setter pair for one field of
 //! `T`, plus the widget kind used to edit it. [`FieldForm::build`] turns a
-//! slice of these into a `Grid`; [`FieldForm::load`]/[`FieldForm::store`]
-//! move values between the widgets and a `T`. Adding a new scalar field to
-//! `Config` or `Provider` only requires one new `Field` entry — no new
-//! widget-wiring code.
+//! slice of these into a `Grid` filled from an initial `T`;
+//! [`FieldForm::store`] writes the widgets' values back into a `T`. Adding a
+//! new scalar field to `Config` or `Provider` only requires one new `Field`
+//! entry — no new widget-wiring code.
 
 //use gio::prelude::*;
 use gtk::prelude::*;
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -81,26 +80,21 @@ impl<T> Field<T> {
     }
 }
 
-/// A built widget bound to one field's getter/setter.
+/// A built widget bound to one field's setter.
 enum FieldWidget<T> {
-    Text(gtk::Entry, fn(&T) -> String, fn(&mut T, String)),
-    OptionalText(gtk::Entry, fn(&T) -> Option<String>, fn(&mut T, Option<String>)),
-    Bool(gtk::Switch, fn(&T) -> bool, fn(&mut T, bool)),
-    F64Spin(gtk::SpinButton, fn(&T) -> f64, fn(&mut T, f64)),
-    U64Spin(gtk::SpinButton, fn(&T) -> u64, fn(&mut T, u64)),
-    Path(gtk::Entry, fn(&T) -> Option<PathBuf>, fn(&mut T, Option<PathBuf>)),
+    Text(gtk::Entry, fn(&mut T, String)),
+    OptionalText(gtk::Entry, fn(&mut T, Option<String>)),
+    Bool(gtk::Switch, fn(&mut T, bool)),
+    F64Spin(gtk::SpinButton, fn(&mut T, f64)),
+    U64Spin(gtk::SpinButton, fn(&mut T, u64)),
+    Path(gtk::Entry, fn(&mut T, Option<PathBuf>)),
 }
 
 /// A form built from a list of [`Field`]s: a `Grid` of label/widget rows,
-/// plus [`load`](FieldForm::load)/[`store`](FieldForm::store) to move values
-/// between the widgets and a `T`.
+/// plus [`store`](FieldForm::store) to write the widgets' values into a `T`.
 pub struct FieldForm<T> {
     pub grid: gtk::Grid,
     widgets: Vec<FieldWidget<T>>,
-    /// Set around programmatic updates ([`load`](FieldForm::load)) so
-    /// [`connect_changed`](FieldForm::connect_changed) can tell those apart
-    /// from genuine user edits.
-    suppress_changed: Rc<Cell<bool>>,
 }
 
 impl<T> FieldForm<T> {
@@ -125,34 +119,34 @@ impl<T> FieldForm<T> {
                     entry.set_hexpand(true);
                     entry.set_text(&get(initial));
                     grid.attach(&entry, 1, row as i32, 1, 1);
-                    FieldWidget::Text(entry, get, set)
+                    FieldWidget::Text(entry, set)
                 }
                 FieldKind::OptionalText { get, set } => {
                     let entry = gtk::Entry::new();
                     entry.set_hexpand(true);
                     entry.set_text(&get(initial).unwrap_or_default());
                     grid.attach(&entry, 1, row as i32, 1, 1);
-                    FieldWidget::OptionalText(entry, get, set)
+                    FieldWidget::OptionalText(entry, set)
                 }
                 FieldKind::Bool { get, set } => {
                     let sw = gtk::Switch::new();
                     sw.set_halign(gtk::Align::Start);
                     sw.set_active(get(initial));
                     grid.attach(&sw, 1, row as i32, 1, 1);
-                    FieldWidget::Bool(sw, get, set)
+                    FieldWidget::Bool(sw, set)
                 }
                 FieldKind::F64Spin { min, max, step, digits, get, set } => {
                     let spin = gtk::SpinButton::with_range(min, max, step);
                     spin.set_digits(digits);
                     spin.set_value(get(initial));
                     grid.attach(&spin, 1, row as i32, 1, 1);
-                    FieldWidget::F64Spin(spin, get, set)
+                    FieldWidget::F64Spin(spin, set)
                 }
                 FieldKind::U64Spin { min, max, step, get, set } => {
                     let spin = gtk::SpinButton::with_range(min, max, step);
                     spin.set_value(get(initial) as f64);
                     grid.attach(&spin, 1, row as i32, 1, 1);
-                    FieldWidget::U64Spin(spin, get, set)
+                    FieldWidget::U64Spin(spin, set)
                 }
                 FieldKind::Path { get, set } => {
                     let entry = gtk::Entry::new();
@@ -192,76 +186,49 @@ impl<T> FieldForm<T> {
                     hbox.append(&entry);
                     hbox.append(&browse);
                     grid.attach(&hbox, 1, row as i32, 1, 1);
-                    FieldWidget::Path(entry, get, set)
+                    FieldWidget::Path(entry, set)
                 }
             };
             widgets.push(widget);
         }
 
-        FieldForm { grid, widgets, suppress_changed: Rc::new(Cell::new(false)) }
+        FieldForm { grid, widgets }
     }
 
-    /// Invoke `f` whenever the user edits any widget's value. Programmatic
-    /// updates via [`load`](FieldForm::load) do not trigger it.
+    /// Invoke `f` whenever the user edits any widget's value.
     pub fn connect_changed(&self, f: Rc<dyn Fn()>) {
         for widget in &self.widgets {
             let f = f.clone();
-            let suppress = self.suppress_changed.clone();
-            let fire = move || {
-                if !suppress.get() {
-                    f();
-                }
-            };
             match widget {
                 FieldWidget::Text(entry, ..) | FieldWidget::OptionalText(entry, ..) | FieldWidget::Path(entry, ..) => {
-                    entry.connect_changed(move |_| fire());
+                    entry.connect_changed(move |_| f());
                 }
                 FieldWidget::Bool(sw, ..) => {
-                    sw.connect_active_notify(move |_| fire());
+                    sw.connect_active_notify(move |_| f());
                 }
                 FieldWidget::F64Spin(spin, ..) | FieldWidget::U64Spin(spin, ..) => {
-                    spin.connect_value_changed(move |_| fire());
+                    spin.connect_value_changed(move |_| f());
                 }
             }
         }
-    }
-
-    /// Repopulate the widgets from `value` (e.g. after a list selection changes).
-    pub fn load(&self, value: &T) {
-        self.suppress_changed.set(true);
-        for widget in &self.widgets {
-            match widget {
-                FieldWidget::Text(entry, get, _) => entry.set_text(&get(value)),
-                FieldWidget::OptionalText(entry, get, _) => {
-                    entry.set_text(&get(value).unwrap_or_default())
-                }
-                FieldWidget::Bool(sw, get, _) => sw.set_active(get(value)),
-                FieldWidget::F64Spin(spin, get, _) => spin.set_value(get(value)),
-                FieldWidget::U64Spin(spin, get, _) => spin.set_value(get(value) as f64),
-                FieldWidget::Path(entry, get, _) => {
-                    entry.set_text(&get(value).map(|p| p.display().to_string()).unwrap_or_default())
-                }
-            }
-        }
-        self.suppress_changed.set(false);
     }
 
     /// Pull the widgets' current values back into `value`.
     pub fn store(&self, value: &mut T) {
         for widget in &self.widgets {
             match widget {
-                FieldWidget::Text(entry, _, set) => set(value, entry.text().trim().to_string()),
-                FieldWidget::OptionalText(entry, _, set) => {
+                FieldWidget::Text(entry, set) => set(value, entry.text().trim().to_string()),
+                FieldWidget::OptionalText(entry, set) => {
                     let text = entry.text().trim().to_string();
                     set(value, if text.is_empty() { None } else { Some(text) });
                 }
-                FieldWidget::Path(entry, _, set) => {
+                FieldWidget::Path(entry, set) => {
                     let text = entry.text().trim().to_string();
                     set(value, if text.is_empty() { None } else { Some(PathBuf::from(text)) });
                 }
-                FieldWidget::Bool(sw, _, set) => set(value, sw.is_active()),
-                FieldWidget::F64Spin(spin, _, set) => set(value, spin.value()),
-                FieldWidget::U64Spin(spin, _, set) => set(value, spin.value_as_int() as u64),
+                FieldWidget::Bool(sw, set) => set(value, sw.is_active()),
+                FieldWidget::F64Spin(spin, set) => set(value, spin.value()),
+                FieldWidget::U64Spin(spin, set) => set(value, spin.value_as_int() as u64),
             }
         }
     }

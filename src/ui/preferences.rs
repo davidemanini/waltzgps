@@ -5,13 +5,16 @@
 //! `state`/disk until OK or Apply is pressed, and Cancel simply drops the
 //! draft. Apply and OK both take effect immediately in the running app
 //! (provider list, cache policy, scroll sensitivity) via `on_commit`.
+//!
+//! The Providers tab is only a list; adding or editing a provider happens in
+//! the modal [`crate::ui::provider_dialog`], which writes a validated
+//! provider back into the draft.
 
 use crate::app_state::SharedState;
 use crate::cache::Cache;
 use crate::config::{Config, Provider};
-use crate::ui::api_key_field::ApiKeySourceField;
 use crate::ui::field::{Field, FieldForm};
-use crate::ui::header_field::HeaderListField;
+use crate::ui::provider_dialog::show_provider_dialog;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -55,39 +58,6 @@ fn general_fields() -> Vec<Field<Config>> {
     ]
 }
 
-/// Scalar `Provider` fields shown in the provider edit form.
-fn provider_fields() -> Vec<Field<Provider>> {
-    vec![
-        Field::text("Name", |p| p.name.clone(), |p, v| p.name = v),
-        Field::text("URL template", |p| p.url.clone(), |p, v| p.url = v),
-        Field::bool_switch("TMS (flip Y)", |p| p.tms, |p, v| p.tms = v),
-        Field::u64_spin(
-            "Max zoom",
-            1.0,
-            22.0,
-            1.0,
-            |p| p.max_zoom as u64,
-            |p, v| p.max_zoom = v as u8,
-        ),
-    ]
-}
-
-/// True if `p` fails validation: missing name/URL, or an API key source
-/// selected with an empty value. Mutual exclusivity of the three sources
-/// needs no check here — it's structurally guaranteed by `ApiKeySource`
-/// being an enum.
-fn provider_invalid(p: &Provider) -> bool {
-    if p.name.is_empty() || p.url.is_empty() {
-        return true;
-    }
-    match &p.api_key_source {
-        Some(crate::config::ApiKeySource::Literal(s)) => s.is_empty(),
-        Some(crate::config::ApiKeySource::File(path)) => path.as_os_str().is_empty(),
-        Some(crate::config::ApiKeySource::Command(c)) => c.is_empty(),
-        None => false,
-    }
-}
-
 /// Open the preferences window. `cache` is updated live on commit; `on_commit`
 /// is invoked after a successful OK/Apply so the caller can refresh anything
 /// else that depends on the (now-updated) `state.config` (provider menu,
@@ -106,7 +76,12 @@ pub fn show_preferences(
         .build();
 
     let draft: Rc<RefCell<Config>> = Rc::new(RefCell::new(state.borrow().config.clone()));
-    let draft_active_provider: Rc<Cell<usize>> = Rc::new(Cell::new(state.borrow().active_provider));
+    // The (provider, mapset) to make active on commit, kept pointing at the
+    // same provider while the list is reordered or shrunk.
+    let draft_active: Rc<Cell<(usize, usize)>> = {
+        let st = state.borrow();
+        Rc::new(Cell::new((st.active_provider, st.active_mapset)))
+    };
 
     let status = gtk::Label::new(None);
     status.set_halign(gtk::Align::Start);
@@ -152,85 +127,118 @@ pub fn show_preferences(
 
     let scroller = gtk::ScrolledWindow::new();
     scroller.set_child(Some(&list));
-    scroller.set_min_content_width(220);
+    scroller.set_hexpand(true);
     scroller.set_vexpand(true);
+    scroller.set_has_frame(true);
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 
-    let initial_provider = draft.borrow().providers.first().cloned().unwrap_or_default();
-    let provider_form =
-        Rc::new(FieldForm::<Provider>::build(&provider_fields(), &initial_provider, Some(&window)));
-    provider_form.connect_changed(mark_dirty.clone());
-
-    let api_key_field = Rc::new(ApiKeySourceField::build(Some(&window)));
-    api_key_field.load(&initial_provider);
-    api_key_field.connect_changed(mark_dirty.clone());
-
-    let header_field = Rc::new(HeaderListField::build());
-    header_field.load(&initial_provider);
-    header_field.connect_changed(mark_dirty.clone());
-
-    let add_button = gtk::Button::with_label("Add");
-    let remove_button = gtk::Button::with_label("Remove");
+    let add_button = gtk::Button::with_label("Add…");
+    let edit_button = gtk::Button::with_label("Edit…");
+    let delete_button = gtk::Button::with_label("Delete");
     let up_button = gtk::Button::from_icon_name("go-up-symbolic");
     up_button.set_tooltip_text(Some("Move provider up"));
     let down_button = gtk::Button::from_icon_name("go-down-symbolic");
     down_button.set_tooltip_text(Some("Move provider down"));
-    let apply_list_button = gtk::Button::with_label("Apply to list");
 
-    // Load the selected provider into the form whenever the selection changes.
+    // Buttons acting on a provider are only usable with one selected.
     {
-        let draft = draft.clone();
-        let provider_form = provider_form.clone();
-        let api_key_field = api_key_field.clone();
-        let header_field = header_field.clone();
-        list.connect_row_selected(move |_, row| {
-            let Some(row) = row else { return };
-            let idx = row.index() as usize;
-            if let Some(p) = draft.borrow().providers.get(idx) {
-                provider_form.load(p);
-                api_key_field.load(p);
-                header_field.load(p);
+        let selection_buttons =
+            [edit_button.clone(), delete_button.clone(), up_button.clone(), down_button.clone()];
+        let sync = move |selected: bool| {
+            for b in &selection_buttons {
+                b.set_sensitive(selected);
             }
-        });
+        };
+        sync(false);
+        list.connect_row_selected(move |_, row| sync(row.is_some()));
     }
     // Select the active provider initially.
-    let initial = state.borrow().active_provider as i32;
-    if let Some(row) = list.row_at_index(initial) {
+    if let Some(row) = list.row_at_index(draft_active.get().0 as i32) {
         list.select_row(Some(&row));
     }
 
-    // Add: append a placeholder provider, select it for editing.
+    // Add: open the dialog on a placeholder provider; append it on OK.
     {
+        let window = window.clone();
         let draft = draft.clone();
         let list = list.clone();
         let mark_dirty = mark_dirty.clone();
         add_button.connect_clicked(move |_| {
-            draft.borrow_mut().providers.push(Provider {
+            let template = Provider {
                 name: "New provider".into(),
                 url: "https://host/{z}/{x}/{y}.png".into(),
-                max_zoom: 19,
                 ..Provider::default()
-            });
-            let last = draft.borrow().providers.len() as i32 - 1;
-            refresh_list(&list, &draft);
-            if let Some(row) = list.row_at_index(last) {
-                list.select_row(Some(&row));
-            }
-            mark_dirty();
+            };
+            let other_names = draft.borrow().providers.iter().map(|p| p.name.clone()).collect();
+            let on_ok: Rc<dyn Fn(Provider)> = {
+                let draft = draft.clone();
+                let list = list.clone();
+                let mark_dirty = mark_dirty.clone();
+                Rc::new(move |p| {
+                    draft.borrow_mut().providers.push(p);
+                    let last = draft.borrow().providers.len() - 1;
+                    refresh_list(&list, &draft);
+                    select_index(&list, last);
+                    mark_dirty();
+                })
+            };
+            show_provider_dialog(window.upcast_ref(), "Add Provider", template, other_names, on_ok);
         });
     }
 
-    // Remove: drop the selected provider (never below one).
+    // Edit: open the dialog on a copy of the selected provider; replace it
+    // on OK. Also bound to row activation (double-click / Enter).
+    let edit: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let draft = draft.clone();
+        let list = list.clone();
+        let mark_dirty = mark_dirty.clone();
+        Rc::new(move || {
+            let Some(row) = list.selected_row() else { return };
+            let idx = row.index() as usize;
+            let (provider, other_names) = {
+                let d = draft.borrow();
+                let Some(p) = d.providers.get(idx).cloned() else { return };
+                let others = d
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != idx)
+                    .map(|(_, p)| p.name.clone())
+                    .collect();
+                (p, others)
+            };
+            // The dialog is modal, so `idx` still names the same provider
+            // when `on_ok` runs.
+            let on_ok: Rc<dyn Fn(Provider)> = {
+                let draft = draft.clone();
+                let list = list.clone();
+                let mark_dirty = mark_dirty.clone();
+                Rc::new(move |p| {
+                    draft.borrow_mut().providers[idx] = p;
+                    refresh_list(&list, &draft);
+                    select_index(&list, idx);
+                    mark_dirty();
+                })
+            };
+            show_provider_dialog(window.upcast_ref(), "Edit Provider", provider, other_names, on_ok);
+        })
+    };
+    {
+        let edit = edit.clone();
+        edit_button.connect_clicked(move |_| edit());
+    }
+
+    // Delete: drop the selected provider (never below one), keeping the
+    // draft active layer pointed at the same provider when it survives.
     {
         let draft = draft.clone();
         let list = list.clone();
         let status = status.clone();
+        let draft_active = draft_active.clone();
         let mark_dirty = mark_dirty.clone();
-        remove_button.connect_clicked(move |_| {
-            let Some(row) = list.selected_row() else {
-                status.set_text("Select a provider to remove.");
-                return;
-            };
+        delete_button.connect_clicked(move |_| {
+            let Some(row) = list.selected_row() else { return };
             let idx = row.index() as usize;
             {
                 let mut d = draft.borrow_mut();
@@ -240,30 +248,29 @@ pub fn show_preferences(
                 }
                 d.providers.remove(idx);
             }
+            let (ap, am) = draft_active.get();
+            if ap == idx {
+                draft_active.set((0, 0));
+            } else if ap > idx {
+                draft_active.set((ap - 1, am));
+            }
             status.set_text("");
             refresh_list(&list, &draft);
-            let count = draft.borrow().providers.len() as i32;
-            let sel = idx.min((count - 1).max(0) as usize) as i32;
-            if let Some(row) = list.row_at_index(sel) {
-                list.select_row(Some(&row));
-            }
+            let count = draft.borrow().providers.len();
+            select_index(&list, idx.min(count - 1));
             mark_dirty();
         });
     }
 
     // Move up / down: swap the selected provider with its neighbour, keeping
-    // the draft active-provider index pointed at the same provider.
+    // the draft active layer pointed at the same provider.
     let reorder = {
         let draft = draft.clone();
         let list = list.clone();
-        let status = status.clone();
-        let draft_active_provider = draft_active_provider.clone();
+        let draft_active = draft_active.clone();
         let mark_dirty = mark_dirty.clone();
         Rc::new(move |up: bool| {
-            let Some(row) = list.selected_row() else {
-                status.set_text("Select a provider to move.");
-                return;
-            };
+            let Some(row) = list.selected_row() else { return };
             let idx = row.index() as usize;
             let target = if up {
                 if idx == 0 {
@@ -279,17 +286,15 @@ pub fn show_preferences(
                     return;
                 }
                 d.providers.swap(idx, target);
-                let ap = draft_active_provider.get();
+                let (ap, am) = draft_active.get();
                 if ap == idx {
-                    draft_active_provider.set(target);
+                    draft_active.set((target, am));
                 } else if ap == target {
-                    draft_active_provider.set(idx);
+                    draft_active.set((idx, am));
                 }
             }
             refresh_list(&list, &draft);
-            if let Some(row) = list.row_at_index(target as i32) {
-                list.select_row(Some(&row));
-            }
+            select_index(&list, target);
             mark_dirty();
         })
     };
@@ -302,62 +307,16 @@ pub fn show_preferences(
         down_button.connect_clicked(move |_| reorder(false));
     }
 
-    // Apply to list: write the form back into the selected provider (in the
-    // draft only — the dialog-wide Apply/OK below is what actually commits).
-    {
-        let draft = draft.clone();
-        let list = list.clone();
-        let status = status.clone();
-        let provider_form = provider_form.clone();
-        let api_key_field = api_key_field.clone();
-        let header_field = header_field.clone();
-        let mark_dirty = mark_dirty.clone();
-        apply_list_button.connect_clicked(move |_| {
-            let Some(row) = list.selected_row() else {
-                status.set_text("Select a provider to edit.");
-                return;
-            };
-            let idx = row.index() as usize;
-            let Some(mut p) = draft.borrow().providers.get(idx).cloned() else { return };
-            provider_form.store(&mut p);
-            api_key_field.store(&mut p);
-            header_field.store(&mut p);
-            if provider_invalid(&p) {
-                status.set_text(
-                    "Name and URL are required, and a selected API key source needs a value.",
-                );
-                return;
-            }
-            draft.borrow_mut().providers[idx] = p;
-            status.set_text("");
-            refresh_list(&list, &draft);
-            if let Some(row) = list.row_at_index(idx as i32) {
-                list.select_row(Some(&row));
-            }
-            mark_dirty();
-        });
-    }
+    let move_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    move_buttons.set_homogeneous(true);
+    move_buttons.append(&up_button);
+    move_buttons.append(&down_button);
 
-    let form_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    form_box.set_hexpand(true);
-    form_box.append(&provider_form.grid);
-
-    let api_key_frame = gtk::Frame::new(Some("API key"));
-    api_key_frame.set_child(Some(api_key_field.widget()));
-    form_box.append(&api_key_frame);
-
-    let headers_frame = gtk::Frame::new(Some("Custom headers"));
-    headers_frame.set_child(Some(header_field.widget()));
-    form_box.append(&headers_frame);
-
-    let list_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    list_buttons.set_halign(gtk::Align::End);
+    let list_buttons = gtk::Box::new(gtk::Orientation::Vertical, 6);
     list_buttons.append(&add_button);
-    list_buttons.append(&remove_button);
-    list_buttons.append(&up_button);
-    list_buttons.append(&down_button);
-    list_buttons.append(&apply_list_button);
-    form_box.append(&list_buttons);
+    list_buttons.append(&edit_button);
+    list_buttons.append(&delete_button);
+    list_buttons.append(&move_buttons);
 
     let providers_split = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     providers_split.set_margin_top(12);
@@ -365,7 +324,7 @@ pub fn show_preferences(
     providers_split.set_margin_start(12);
     providers_split.set_margin_end(12);
     providers_split.append(&scroller);
-    providers_split.append(&form_box);
+    providers_split.append(&list_buttons);
 
     // --- Assembly --------------------------------------------------------
     let notebook = gtk::Notebook::new();
@@ -373,17 +332,12 @@ pub fn show_preferences(
     notebook.append_page(&providers_split, Some(&gtk::Label::new(Some("Providers"))));
     notebook.set_vexpand(true);
 
-    // Flush the currently-selected provider row into the draft, then
-    // validate and, on success, write the draft back into `state`, persist
+    // Validate the draft and, on success, write it back into `state`, persist
     // it, apply it live, and invoke `on_commit`. Returns whether it succeeded.
     let commit: Rc<dyn Fn() -> bool> = {
         let state = state.clone();
         let draft = draft.clone();
-        let draft_active_provider = draft_active_provider.clone();
-        let list = list.clone();
-        let provider_form = provider_form.clone();
-        let api_key_field = api_key_field.clone();
-        let header_field = header_field.clone();
+        let draft_active = draft_active.clone();
         let general_form = general_form.clone();
         let status = status.clone();
         let cache = cache.clone();
@@ -391,33 +345,26 @@ pub fn show_preferences(
         let dirty = dirty.clone();
         let apply_button = apply_button.clone();
         Rc::new(move || {
-            if let Some(row) = list.selected_row() {
-                let idx = row.index() as usize;
-                let existing = draft.borrow().providers.get(idx).cloned();
-                if let Some(mut p) = existing {
-                    provider_form.store(&mut p);
-                    api_key_field.store(&mut p);
-                    header_field.store(&mut p);
-                    draft.borrow_mut().providers[idx] = p;
-                }
-            }
-
             let mut cfg = draft.borrow().clone();
             general_form.store(&mut cfg);
 
-            if cfg.providers.is_empty()
-                || cfg.providers.iter().any(provider_invalid) {
-                status.set_text(
-                    "Every provider needs a non-empty name and URL, and a selected API key source needs a value.",
-                );
+            if let Err(msg) = cfg.validate() {
+                status.set_text(&msg);
                 return false;
             }
 
             {
                 let mut st = state.borrow_mut();
                 st.config = cfg.clone();
-                let len = st.config.providers.len();
-                st.active_provider = draft_active_provider.get().min(len - 1);
+                // Clamp: the active provider may have lost mapsets in an edit.
+                let (ap, am) = draft_active.get();
+                let ap = ap.min(st.config.providers.len() - 1);
+                let am = am.min(st.config.providers[ap].mapset_count() - 1);
+                st.active_provider = ap;
+                st.active_mapset = am;
+                draft_active.set((ap, am));
+                let max_zoom = st.max_zoom();
+                st.map.zoom = st.map.zoom.min(max_zoom);
             }
             *draft.borrow_mut() = cfg.clone();
 
@@ -484,18 +431,36 @@ pub fn show_preferences(
     window
 }
 
-/// Rebuild the provider list rows from the draft config.
+/// Rebuild the provider list rows from the draft config: the name, plus a
+/// dim line listing the mapsets of providers that have any.
 fn refresh_list(list: &gtk::ListBox, draft: &Rc<RefCell<Config>>) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
     for provider in &draft.borrow().providers {
-        let label = gtk::Label::new(Some(&provider.name));
-        label.set_halign(gtk::Align::Start);
-        label.set_margin_top(6);
-        label.set_margin_bottom(6);
-        label.set_margin_start(8);
-        label.set_margin_end(8);
-        list.append(&label);
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+        row.set_margin_start(8);
+        row.set_margin_end(8);
+        let name = gtk::Label::new(Some(&provider.name));
+        name.set_halign(gtk::Align::Start);
+        row.append(&name);
+        if !provider.mapsets.is_empty() {
+            let labels: Vec<&str> =
+                (0..provider.mapsets.len()).filter_map(|i| provider.mapset_label(i)).collect();
+            let mapsets = gtk::Label::new(Some(&labels.join(", ")));
+            mapsets.set_halign(gtk::Align::Start);
+            mapsets.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            mapsets.add_css_class("dim-label");
+            row.append(&mapsets);
+        }
+        list.append(&row);
+    }
+}
+
+fn select_index(list: &gtk::ListBox, idx: usize) {
+    if let Some(row) = list.row_at_index(idx as i32) {
+        list.select_row(Some(&row));
     }
 }

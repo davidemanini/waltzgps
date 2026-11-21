@@ -5,9 +5,7 @@
 
 use crate::config::{ApiKeySource, Provider};
 use gtk::prelude::*;
-use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 pub struct ApiKeySourceField {
     container: gtk::Box,
@@ -19,10 +17,6 @@ pub struct ApiKeySourceField {
     file_browse: gtk::Button,
     command_radio: gtk::CheckButton,
     command_entry: gtk::Entry,
-    /// Set around [`load`](ApiKeySourceField::load) so
-    /// [`connect_changed`](ApiKeySourceField::connect_changed) can tell
-    /// programmatic updates apart from genuine user edits.
-    suppress_changed: Rc<Cell<bool>>,
 }
 
 impl ApiKeySourceField {
@@ -54,8 +48,7 @@ impl ApiKeySourceField {
 
         // Sensitivity follows the active radio; this is what makes the
         // mutual exclusivity visually obvious (only one entry is ever
-        // editable). Independent of dirty-tracking, so it's wired directly
-        // rather than through `connect_changed`.
+        // editable).
         {
             let literal_entry = literal_entry.clone();
             literal_radio.connect_toggled(move |cb| literal_entry.set_sensitive(cb.is_active()));
@@ -122,7 +115,6 @@ impl ApiKeySourceField {
             file_browse,
             command_radio,
             command_entry,
-            suppress_changed: Rc::new(Cell::new(false)),
         }
     }
 
@@ -132,7 +124,6 @@ impl ApiKeySourceField {
 
     /// Repopulate the radios/entries from `provider`.
     pub fn load(&self, provider: &Provider) {
-        self.suppress_changed.set(true);
         self.literal_entry.set_text("");
         self.file_entry.set_text("");
         self.command_entry.set_text("");
@@ -158,7 +149,6 @@ impl ApiKeySourceField {
         self.file_entry.set_sensitive(self.file_radio.is_active());
         self.file_browse.set_sensitive(self.file_radio.is_active());
         self.command_entry.set_sensitive(self.command_radio.is_active());
-        self.suppress_changed.set(false);
     }
 
     /// Pull the widgets' current selection back into `provider`. Reflects
@@ -174,30 +164,5 @@ impl ApiKeySourceField {
         } else {
             None
         };
-    }
-
-    /// Invoke `f` whenever the user changes the selected radio or edits the
-    /// active entry. Programmatic updates via [`load`](Self::load) do not
-    /// trigger it.
-    pub fn connect_changed(&self, f: Rc<dyn Fn()>) {
-        for radio in [&self.none_radio, &self.literal_radio, &self.file_radio, &self.command_radio]
-        {
-            let f = f.clone();
-            let suppress = self.suppress_changed.clone();
-            radio.connect_toggled(move |_| {
-                if !suppress.get() {
-                    f();
-                }
-            });
-        }
-        for entry in [&self.literal_entry, &self.file_entry, &self.command_entry] {
-            let f = f.clone();
-            let suppress = self.suppress_changed.clone();
-            entry.connect_changed(move |_| {
-                if !suppress.get() {
-                    f();
-                }
-            });
-        }
     }
 }
