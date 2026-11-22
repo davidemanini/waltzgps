@@ -11,6 +11,7 @@ use crate::ui::api_key_field::ApiKeySourceField;
 use crate::ui::field::{Field, FieldForm};
 use crate::ui::header_field::HeaderListField;
 use crate::ui::mapset_field::MapsetListField;
+use crate::ui::set_margins;
 use gtk::prelude::*;
 use std::rc::Rc;
 
@@ -31,6 +32,24 @@ fn provider_fields() -> Vec<Field<Provider>> {
     ]
 }
 
+/// Wrap `child` in a titled frame, inset a little from its border.
+fn framed(label: &str, child: &impl IsA<gtk::Widget>) -> gtk::Frame {
+    set_margins(child, 6);
+    let frame = gtk::Frame::new(Some(label));
+    frame.set_child(Some(child));
+    frame
+}
+
+/// One of the two side-by-side columns of the dialog body.
+fn column(children: &[&gtk::Widget]) -> gtk::Box {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    column.set_width_request(600);
+    for child in children {
+        column.append(*child);
+    }
+    column
+}
+
 /// Open the dialog on a copy of `initial`. `other_names` are the names of
 /// the remaining providers, which the edited one must not reuse. `on_ok`
 /// receives the validated provider; the dialog then closes itself.
@@ -45,7 +64,7 @@ pub fn show_provider_dialog(
         .title(title)
         .transient_for(parent)
         .modal(true)
-        .default_width(640)
+        // No default width: the two fixed-width columns set the minimum.
         .default_height(620)
         .build();
 
@@ -66,26 +85,24 @@ pub fn show_provider_dialog(
     let header_field = HeaderListField::build();
     header_field.load(&initial);
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    body.set_margin_top(12);
-    body.set_margin_bottom(12);
-    body.set_margin_start(12);
-    body.set_margin_end(12);
-    body.append(&form.grid);
-    body.append(&placeholders);
-    for (label, child) in [
-        ("Mapsets", mapset_field.widget()),
-        ("API key", api_key_field.widget()),
-        ("Custom headers", header_field.widget()),
-    ] {
-        let frame = gtk::Frame::new(Some(label));
-        child.set_margin_top(6);
-        child.set_margin_bottom(6);
-        child.set_margin_start(6);
-        child.set_margin_end(6);
-        frame.set_child(Some(child));
-        body.append(&frame);
-    }
+    let body = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    body.set_homogeneous(true);
+    set_margins(&body, 12);
+    body.append(&column(&[
+        form.grid.upcast_ref(),
+        placeholders.upcast_ref(),
+        framed("Mapsets", mapset_field.widget()).upcast_ref(),
+    ]));
+    body.append(&column(&[
+        framed("API key", api_key_field.widget()).upcast_ref(),
+        framed("Custom headers", header_field.widget()).upcast_ref(),
+    ]));
+
+    // Vertical only: horizontally the dialog is always as wide as the columns.
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_child(Some(&body));
+    scroller.set_vexpand(true);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 
     let status = gtk::Label::new(None);
     status.set_halign(gtk::Align::Start);
@@ -148,7 +165,7 @@ pub fn show_provider_dialog(
     bottom.append(&buttons);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&body);
+    root.append(&scroller);
     root.append(&bottom);
 
     window.set_child(Some(&root));
