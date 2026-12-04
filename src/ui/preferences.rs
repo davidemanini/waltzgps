@@ -89,6 +89,8 @@ pub fn show_preferences(
 
     // Bottom bar buttons, created early so `mark_dirty` (and the provider-tab
     // handlers below) can reference `apply_button`'s sensitivity.
+    let reset_button = gtk::Button::with_label("Reset Defaults");
+    reset_button.set_tooltip_text(Some("Restore all settings to their defaults"));
     let cancel_button = gtk::Button::with_label("Cancel");
     let apply_button = gtk::Button::with_label("Apply");
     let ok_button = gtk::Button::with_label("OK");
@@ -134,6 +136,8 @@ pub fn show_preferences(
 
     let add_button = gtk::Button::with_label("Add…");
     let edit_button = gtk::Button::with_label("Edit…");
+    let reset_providers_button = gtk::Button::with_label("Reset Defaults");
+    reset_providers_button.set_tooltip_text(Some("Restore the default provider list"));
     let delete_button = gtk::Button::with_label("Delete");
     let up_button = gtk::Button::from_icon_name("go-up-symbolic");
     up_button.set_tooltip_text(Some("Move provider up"));
@@ -183,6 +187,22 @@ pub fn show_preferences(
                 })
             };
             show_provider_dialog(window.upcast_ref(), "Add Provider", template, other_names, on_ok);
+        });
+    }
+
+    // Reset Defaults (providers tab): restore the default provider list,
+    // with the first provider active.
+    {
+        let draft = draft.clone();
+        let list = list.clone();
+        let draft_active = draft_active.clone();
+        let mark_dirty = mark_dirty.clone();
+        reset_providers_button.connect_clicked(move |_| {
+            draft.borrow_mut().providers = Config::default().providers;
+            draft_active.set((0, 0));
+            refresh_list(&list, &draft);
+            select_index(&list, 0);
+            mark_dirty();
         });
     }
 
@@ -317,6 +337,7 @@ pub fn show_preferences(
     list_buttons.append(&edit_button);
     list_buttons.append(&delete_button);
     list_buttons.append(&move_buttons);
+    list_buttons.append(&reset_providers_button);
 
     let providers_split = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     providers_split.set_margin_top(12);
@@ -408,8 +429,26 @@ pub fn show_preferences(
         });
     }
 
+    // Reset Defaults (all tabs): general/cache fields and the provider list.
+    {
+        let draft = draft.clone();
+        let draft_active = draft_active.clone();
+        let general_form = general_form.clone();
+        let list = list.clone();
+        reset_button.connect_clicked(move |_| {
+            let defaults = Config::default();
+            general_form.load(&defaults);
+            draft.borrow_mut().providers = defaults.providers;
+            draft_active.set((0, 0));
+            refresh_list(&list, &draft);
+            select_index(&list, 0);
+            mark_dirty();
+        });
+    }
+
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
+    buttons.append(&reset_button);
     buttons.append(&cancel_button);
     buttons.append(&apply_button);
     buttons.append(&ok_button);
@@ -445,7 +484,16 @@ fn refresh_list(list: &gtk::ListBox, draft: &Rc<RefCell<Config>>) {
         row.set_margin_end(8);
         let name = gtk::Label::new(Some(&provider.name));
         name.set_halign(gtk::Align::Start);
-        row.append(&name);
+        if provider.is_active() {
+            row.append(&name);
+        } else {
+            let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            title.append(&name);
+            let inactive = gtk::Label::new(Some("inactive: needs an API key"));
+            inactive.add_css_class("error");
+            title.append(&inactive);
+            row.append(&title);
+        }
         if !provider.mapsets.is_empty() {
             let labels: Vec<&str> =
                 (0..provider.mapsets.len()).filter_map(|i| provider.mapset_label(i)).collect();

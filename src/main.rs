@@ -4,6 +4,7 @@ mod app_state;
 #[cfg(feature = "bench")]
 mod bench;
 mod cache;
+mod catalog;
 mod config;
 mod downloader;
 mod geo;

@@ -33,6 +33,13 @@ pub struct Provider {
     /// a single map and its URL has no `{mapset}` placeholder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mapsets: Vec<Mapset>,
+    /// The provider is unusable without an API key. Until `api_key_source`
+    /// is set it is "dormant": listed in preferences but never fetched from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_api_key: bool,
+    /// Where the user can obtain an API key, shown for dormant providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signup_url: Option<String>,
 }
 
 /// One map served by a provider, selected by substituting `id` into the
@@ -59,11 +66,19 @@ impl Default for Provider {
             api_key_source: None,
             headers: Vec::new(),
             mapsets: Vec::new(),
+            requires_api_key: false,
+            signup_url: None,
         }
     }
 }
 
 impl Provider {
+    /// False for a provider that requires an API key but has none
+    /// configured yet (a dormant provider).
+    pub fn is_active(&self) -> bool {
+        !self.requires_api_key || self.api_key_source.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
     /// Number of selectable maps: at least one, even without mapsets.
     pub fn mapset_count(&self) -> usize {
         self.mapsets.len().max(1)
@@ -96,12 +111,7 @@ impl Provider {
             return Err(format!("Provider '{name}' needs a URL template."));
         }
         if let Some(src) = &self.api_key_source {
-            let empty = match src {
-                ApiKeySource::Literal(s) => s.trim().is_empty(),
-                ApiKeySource::File(path) => path.as_os_str().is_empty(),
-                ApiKeySource::Command(cmd) => cmd.trim().is_empty(),
-            };
-            if empty {
+            if src.is_empty() {
                 return Err(format!("Provider '{name}' has an API key source with an empty value."));
             }
         }
@@ -140,6 +150,17 @@ pub enum ApiKeySource {
     File(PathBuf),
     /// Run via a shell, capture trimmed stdout.
     Command(String),
+}
+
+impl ApiKeySource {
+    /// True when the source's value is blank (so it can never yield a key).
+    pub fn is_empty(&self) -> bool {
+        match self {
+            ApiKeySource::Literal(s) => s.trim().is_empty(),
+            ApiKeySource::File(path) => path.as_os_str().is_empty(),
+            ApiKeySource::Command(cmd) => cmd.trim().is_empty(),
+        }
+    }
 }
 
 /// A custom HTTP header sent with a provider's tile requests.
@@ -219,22 +240,7 @@ impl Default for Config {
                 pinch_zoom_enabled: default_pinch_zoom_enabled(),
                 pinch_zoom_sensitivity: default_pinch_zoom_sensitivity(),
             },
-            providers: vec![
-                Provider {
-                    name: "OpenStreetMap".into(),
-                    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png".into(),
-                    tms: false,
-                    max_zoom: 19,
-                    ..Provider::default()
-                },
-                Provider {
-                    name: "OpenTopoMap".into(),
-                    url: "https://a.tile.opentopomap.org/{z}/{x}/{y}.png".into(),
-                    tms: false,
-                    max_zoom: 17,
-                    ..Provider::default()
-                },
-            ],
+            providers: crate::catalog::providers(),
             cache: CachePolicy::default(),
         }
     }
@@ -431,9 +437,10 @@ mod tests {
     #[test]
     fn layer_index_falls_back() {
         let mut cfg = Config::default();
+        let mapy_idx = cfg.providers.len();
         cfg.providers.push(mapy());
-        assert_eq!(cfg.layer_index("mapy", "aerial"), (2, 1));
-        assert_eq!(cfg.layer_index("mapy", "gone"), (2, 0));
+        assert_eq!(cfg.layer_index("mapy", "aerial"), (mapy_idx, 1));
+        assert_eq!(cfg.layer_index("mapy", "gone"), (mapy_idx, 0));
         assert_eq!(cfg.layer_index("OpenTopoMap", ""), (1, 0));
         assert_eq!(cfg.layer_index("gone", "aerial"), (0, 0));
     }
@@ -450,5 +457,17 @@ mod tests {
         assert!(back.api_key_source.is_none());
         assert!(back.headers.is_empty());
         assert!(back.mapsets.is_empty());
+    }
+
+    #[test]
+    fn is_active_requires_a_nonblank_key_source_only_when_required() {
+        let mut p = Provider::default();
+        assert!(p.is_active());
+        p.requires_api_key = true;
+        assert!(!p.is_active());
+        p.api_key_source = Some(ApiKeySource::Literal("  ".into()));
+        assert!(!p.is_active());
+        p.api_key_source = Some(ApiKeySource::Literal("abc".into()));
+        assert!(p.is_active());
     }
 }

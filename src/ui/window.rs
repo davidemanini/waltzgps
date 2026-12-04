@@ -253,7 +253,11 @@ fn build_controls(
 /// single-map provider, a submenu of mapsets for the others.
 fn populate_provider_section(section: &gio::Menu, state: &SharedState) {
     section.remove_all();
-    for (i, provider) in state.borrow().config.providers.iter().enumerate() {
+    // Dormant providers are skipped but keep their indices, which are what
+    // the `layer` action targets.
+    for (i, provider) in
+        state.borrow().config.providers.iter().enumerate().filter(|(_, p)| p.is_active())
+    {
         let radio = |label: &str, mapset: usize| {
             let item = gio::MenuItem::new(Some(label), None);
             item.set_action_and_target_value(

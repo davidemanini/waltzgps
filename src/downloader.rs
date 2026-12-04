@@ -285,7 +285,8 @@ fn resolve_key(
     provider: &Provider,
 ) -> KeyState {
     let Some(src) = &provider.api_key_source else {
-        return KeyState::NotNeeded;
+        // A dormant provider must not hit the network with an empty key.
+        return if provider.requires_api_key { KeyState::Failed } else { KeyState::NotNeeded };
     };
 
     // Can't block or hang, so just answer inline; never touches the cache.
@@ -531,5 +532,18 @@ mod tests {
         let key_cache: Arc<Mutex<HashMap<usize, ResolvedKeyState>>> =
             Arc::new(Mutex::new(HashMap::new()));
         assert!(matches!(resolve_key(&key_cache, 0, &provider), KeyState::NotNeeded));
+    }
+
+    #[test]
+    fn resolve_key_fails_for_dormant_provider() {
+        let provider = Provider {
+            name: "t".into(),
+            url: "https://s/{z}/{x}/{y}.png?k={api_key}".into(),
+            requires_api_key: true,
+            ..Provider::default()
+        };
+        let key_cache: Arc<Mutex<HashMap<usize, ResolvedKeyState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        assert!(matches!(resolve_key(&key_cache, 0, &provider), KeyState::Failed));
     }
 }
